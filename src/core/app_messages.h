@@ -32,17 +32,15 @@ constexpr UINT kHotkeyRecordingMessage = WM_APP + 11;
 constexpr UINT kAudioCaptureErrorMessage = WM_APP + 12;
 constexpr UINT kWaveInCaptureErrorMessage = WM_APP + 13;
 constexpr UINT kDoubaoImeSettingsCredentialsMessage = WM_APP + 14;
-// Privacy-safe clipboard diagnostics; wParam is the event, lParam is a count
-// (restore failures) or elapsed milliseconds (pending paste).
+// Clipboard diagnostics carry counts, elapsed milliseconds or ASR attempt IDs.
 constexpr UINT kClipboardDiagnosticMessage = WM_APP + 15;
 constexpr WPARAM kClipboardRestoreFailed = 1;
 constexpr WPARAM kClipboardPasteStillPending = 2;
 constexpr WPARAM kClipboardFallbackCopied = 3;
 constexpr WPARAM kClipboardFallbackCancelled = 4;
-// Posted by the injection reflection worker once it has read the focused
-// document back (see learning_intake). lParam owns a heap InjectionReflection;
-// the handler deletes it. The sequence lets a stale read-back be dropped, and
-// `reason` carries a static skip reason so the app layer owns all logging.
+constexpr WPARAM kClipboardShortcutRead = 5;
+constexpr WPARAM kClipboardShortcutUnread = 6;
+// The learning worker has put a snapshot in the app's single-result mailbox.
 constexpr UINT kInjectionReflectionMessage = WM_APP + 16;
 // Settings 窗口在语言切换保存后自我重建（destroy + create），控件全部换新语言表。
 constexpr UINT kUiLanguageReapplyMessage = WM_APP + 17;
@@ -50,6 +48,8 @@ constexpr UINT kUiLanguageReapplyMessage = WM_APP + 17;
 // **发往主窗口**，因为 Settings 窗口会被语言切换销毁重建；主窗口再转给当前 Settings 窗口。
 // payload 的所有权随消息转移：无人接收时必须由接收方 delete。
 constexpr UINT kModelDownloadDoneMessage = WM_APP + 20;
+constexpr UINT kLearningEditMessage = WM_APP + 21;
+constexpr UINT kMicrophoneTestMessage = WM_APP + 22;
 
 // 同线程跨窗口转发携带 heap payload 的消息必须**同步**派发。
 // PostMessage 的转发会排在已入队的销毁消息之后（WM_CLOSE、语言重建的 DestroyWindow、
@@ -61,13 +61,6 @@ inline bool SendToWindow(HWND target, UINT msg, WPARAM wParam, LPARAM lParam) {
     SendMessageW(target, msg, wParam, lParam);
     return true;
 }
-
-struct InjectionReflection {
-    uint64_t sequence = 0;
-    bool readSucceeded = false;
-    const char* reason = "";
-    std::wstring observedText;
-};
 
 constexpr WPARAM kHotkeyRecordingStart = 1;
 constexpr WPARAM kHotkeyRecordingStop = 2;
@@ -87,6 +80,12 @@ constexpr UINT_PTR kMicKeepAliveTimer = 6;
 constexpr UINT_PTR kRecordingWatchdogTimer = 7;
 constexpr UINT_PTR kClipboardRestoreTimer = 8;
 constexpr UINT_PTR kWtsRetryTimer = 9;
+constexpr UINT_PTR kAsrRetryExpiryTimer = 10;
+constexpr UINT_PTR kLearningSnapshotTimer = 11;
+constexpr UINT_PTR kLearningCommitTimer = 12;
+constexpr UINT_PTR kLearningExpiryTimer = 13;
+constexpr UINT_PTR kMicrophoneTestTimer = 14;
+constexpr UINT kAsrManualRetryLifetimeMs = 30000;
 
 constexpr UINT kCapsLockLongPressMs = 300;
 // Key-up does not stop capture immediately; the short delay keeps the tail of
@@ -107,3 +106,4 @@ constexpr UINT ID_TRAY_QUIT = 1004;
 constexpr UINT ID_TRAY_DEBUG_MODE = 1005;
 constexpr UINT ID_TRAY_FORCE_UNICODE = 1006;
 constexpr UINT ID_TRAY_COPY_LAST_TRANSCRIPT = 1007;
+constexpr UINT ID_TRAY_RETRY_LAST_ASR = 1008;

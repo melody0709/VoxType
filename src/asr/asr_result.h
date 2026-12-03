@@ -2,6 +2,7 @@
 
 #include "config_store.h"
 
+#include <cstddef>
 #include <string>
 
 enum class AsrResultKind {
@@ -44,6 +45,8 @@ bool IsUsableAsrTextForContext(const std::wstring& text);
 // Recovery caching (including stale results) uses the same text classification
 // as the shared context path, plus the caller's explicit sensitive evidence.
 bool IsTranscriptRecoveryEligible(const std::wstring& text, bool sensitive);
+bool IsManualAsrRetryEligible(AsrResultClassification result, bool authorizedTarget,
+                              bool selectionRewrite, size_t pcmBytes);
 bool ShouldRunLlmRefine(const Config& config, const std::wstring& text);
 std::wstring AsrBackendDisplayName(const Config& config);
 const char* AsrBackendDebugName(const std::wstring& asrBackend);

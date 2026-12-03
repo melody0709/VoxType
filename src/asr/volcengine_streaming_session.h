@@ -15,7 +15,8 @@ std::unique_ptr<IStreamingAsrSession> CreateVolcengineStreamingSession(
     const Config& config,
     HWND targetWindow,
     AsrLlmRefineFn refineFn,
-    std::wstring* lastRawAsrText);
+    std::wstring* lastRawAsrText,
+    bool isolatedConnection = false);
 
 size_t VolcengineRecognitionHistorySize();
 

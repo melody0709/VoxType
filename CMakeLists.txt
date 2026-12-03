@@ -436,7 +436,7 @@ target_include_directories(clipboard_test PRIVATE
 if(MSVC)
     target_compile_options(clipboard_test PRIVATE /O2 /EHsc /utf-8)
 endif()
-target_link_libraries(clipboard_test PRIVATE voxtype_browser_transport user32 ole32 oleaut32 imm32)
+target_link_libraries(clipboard_test PRIVATE voxtype_browser_transport user32 ole32 oleaut32 imm32 shell32)
 set_target_properties(clipboard_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/../../artifacts/tests"
 )

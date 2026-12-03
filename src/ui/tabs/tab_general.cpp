@@ -168,6 +168,10 @@ void TabGeneral::CreateControls(HWND parent) {
                                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_RESTORE_CLIPBOARD)), GetParentInstance(parent), nullptr);
     ApplyUiFont(fastPasteCheckbox);
     AddGeneralControl(fastPasteCheckbox);
+    AddGeneralControl(CreateButton(parent, IDC_MICROPHONE_TEST,
+        S(UiStyle::ContentLeft + UiStyle::GeneralMicTestOffsetX),
+        inputY + S(UiStyle::GeneralInputCheckOffsetY), S(UiStyle::GeneralMicTestW),
+        S(UiStyle::ActionBtnH), text.generalMicrophoneTest));
 
     // Row 2 of the same group: local voice-cleanup controls (P3).
     const int cleanupY = inputY + S(UiStyle::GeneralCleanupRowOffsetY);
@@ -263,6 +267,7 @@ void TabGeneral::CreateControls(HWND parent) {
 }
 
 void TabGeneral::DestroyControls() {
+    SendToWindow(GetHotkeyTargetWindow(), kMicrophoneTestMessage, 0, 0);
     if (m_parent) KillTimer(m_parent, reinterpret_cast<UINT_PTR>(this));
     m_parent = nullptr;
     for (HWND c : m_controls) {
@@ -276,7 +281,10 @@ void TabGeneral::Show(bool visible) {
         if (visible) {
             RefreshBrowserBridgeControl(m_parent);
             SetTimer(m_parent, reinterpret_cast<UINT_PTR>(this), 1000, nullptr);
-        } else KillTimer(m_parent, reinterpret_cast<UINT_PTR>(this));
+        } else {
+            KillTimer(m_parent, reinterpret_cast<UINT_PTR>(this));
+            SendToWindow(GetHotkeyTargetWindow(), kMicrophoneTestMessage, 0, 0);
+        }
     }
     for (HWND c : m_controls) {
         ShowWindow(c, visible ? SW_SHOW : SW_HIDE);
@@ -326,6 +334,9 @@ bool TabGeneral::SaveStartupRegistration(HWND parent) {
 }
 
 bool TabGeneral::HandleCommand(HWND parent, WORD notifyCode, WORD controlId, HWND control) {
+    if (controlId == IDC_MICROPHONE_TEST && notifyCode == BN_CLICKED) {
+        return SendToWindow(GetHotkeyTargetWindow(), kMicrophoneTestMessage, 1, 0);
+    }
     (void)notifyCode;
     (void)control;
     if (controlId == IDC_BROWSER_REGISTER_BRIDGE) {
@@ -380,12 +391,7 @@ bool TabGeneral::HandleCommand(HWND parent, WORD notifyCode, WORD controlId, HWN
         SetStatus(parent, ui_strings::UiText().learningClearFailed);
         return true;
     }
-    // Drop the pending reflection before reporting success. A worker that already
-    // snapshotted the injection still calls learning_store::Add() when its message
-    // reaches this window, and Add re-reads the (now empty) file, so without this
-    // the pair would be written straight back and the status line above would be
-    // a lie. The whole window is reflectionDelayMs (2.5 s by default), so
-    // "dictate, then clear" hits it reliably.
+    // Invalidate the injection so a pending observation cannot restore a cleared pair.
     injection_ledger::Invalidate();
     SetStatus(parent, ui_strings::UiText().learningCleared);
     return true;

@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  当前版本：<code>v0.13.2</code> &nbsp;|&nbsp; 🇬🇧 <a href="../README.md">English</a>
+  当前版本：<code>v0.13.3</code> &nbsp;|&nbsp; 🇬🇧 <a href="../README.md">English</a>
 </p>
 
 https://github.com/user-attachments/assets/36243dc2-cfc8-41fb-b0cf-6e558f02cd5e
@@ -94,6 +94,8 @@ https://github.com/user-attachments/assets/36243dc2-cfc8-41fb-b0cf-6e558f02cd5e
   - 默认 CapsLock：短按切换大小写，长按 300ms 触发语音输入
   - Settings 打开期间录音热键保持可用（可直接按住现场试听）；仅当本输入框持有焦点时监听器才挂起
 - `Partial result` — 说话期间的实时打字机预览，对全部流式后端（Local / 千问 / 火山 / 豆包 IME / 千问 IME 免 Key）统一生效
+- **快速粘贴 + 剪贴板历史**（默认勾选）。勾选后，走剪贴板的转写可进入 Win+V。取消勾选后，VoxType 将粘贴用的文本排除在 Windows 剪贴板历史之外，并在支持保护模式的窗口中恢复原剪贴板。
+  - **scrcpy** 在取消勾选时也能直接粘贴中文，普通会话走 Ctrl+V。VoxType 将临时写入排除在 Win+V 之外，粘贴后恢复原剪贴板。scrcpy 随后单独回传的手机剪贴板仍可能进入历史。需要单向粘贴时，可用 `--no-clipboard-autosync --shortcut-mod=lalt` 启动，VoxType 会发送左 Alt+V。开启 `--legacy-paste` 时，中文等非 ASCII 转写会走找回路径。[scrcpy 剪贴板说明](https://github.com/Genymobile/scrcpy/blob/v3.3.4/doc/control.md#copy-paste)
 - `Start VoxType when I sign in to Windows` — 写入当前用户的开机启动项，默认关闭；移动 Portable 目录后保存会自动修正记录的可执行文件路径
 
 **Speech Engine tab**（语音识别引擎：唯一识别配置入口）
@@ -140,7 +142,7 @@ https://github.com/user-attachments/assets/36243dc2-cfc8-41fb-b0cf-6e558f02cd5e
   - ASR Mode：`bigmodel_nostream`（推荐，准确率最高）/ `bigmodel_async`（最佳延迟）/ `bigmodel`（实时部分结果）
   - Model Version：`Seed-ASR 2.0 (duration)` / `Seed-ASR 2.0 (concurrent)` / `BigASR 1.0 (duration)` / `BigASR 1.0 (concurrent)`
   - `[Advanced...]`（810×800）集中收纳低频微调：自学习平台的热词 ID/Name 与替换词表 ID/Name、`Enable history context` 与历史轮数、`end_window_size`、`force_to_speech_time`、`enable_ddc` / `enable_nonstream` / `enable_poi_fc` / `enable_music_fc` 协议开关，以及扩展参数 JSON 编辑器
-  - Use focused input field text as context — 读取当前输入框文本作为 ASR 上下文（UIA/MSAA/WM_GETTEXT 分层 Fallback，输入框优先、历史兜底）
+  - Use focused input field text as context — 桌面应用通过 Windows 无障碍接口读取焦点输入框，支持的浏览器通过配套扩展读取。输入框文本优先于历史。
   - Reuse common vocabulary (vocabulary.json) — 复用 `Vocabulary` 标签页的通用热词表
 - **Qwen ASR (DashScope)**：`API Key`（DPAPI 加密）+ `Base URL` + `Model` + `Language` + `Chunk ms` + `Test Connection`
   - 新安装默认模型：`qwen-audio-3.1-asr-flash-message`；已有配置保持原模型
@@ -164,7 +166,9 @@ https://github.com/user-attachments/assets/36243dc2-cfc8-41fb-b0cf-6e558f02cd5e
   - `Debug log` 只开启本地千问协议诊断日志，不改变识别结果。
 - 云端 ASR 由远端完成识别；启用 VAD 时，Qwen 和火山引擎使用本地 streaming VAD trim，批量云端后端使用 batch VAD trim 后再上传，千问 IME Free/Doubao IME 直接上传完整原始 PCM/Opus，不走本地 VAD，而是依赖服务端分段。本地标点模型在云端后端下仍不生效
 - **面向全部后端的本地文本清理（默认关闭）**：`标点处理` 可选 `keep_all`（默认）、`space_replace`（标点转空格）、`remove_trailing`（每行去掉一个尾标点）；`中英/数字间加空格` 按脚本边界插空格。两者都按官方豆包输入法逆向出的规则实现：精确标点集合、尾标点保留集、纯数字旁路（`50%`、`3.14` 不被改坏）与 AutoSpace 谓词。出厂默认下最终文本**逐字节原样**通过，已由 `tests/text_post_process_test.cpp` 锁定。
-- **从你自己的修改中学习（默认关闭；全部后端）**：开启后，每次上屏都会对前台文档做一次读回，提取局部 `原词 → 改词` 对并落盘；学习词并入热词表（总量 ≤64、**最低权重**、永不进入 50 权重档、永不覆盖显式词条）。**学到的词会随具备热词通道的云端后端（Qwen、火山）作为热词上传**——这是它影响识别的唯一途径，因此请把该开关理解为"允许把派生自文档的词发给服务端"。关闭后既不读回、也不再使用已学词；General 页的 `Clear learned data` 可删除存储。敏感焦点 fail-closed：不读回、不落盘。配置键：`asr_learning_enabled`（对应 General 复选框）、`asr_learning_reflect_delay_ms`、`asr_learning_max_pairs`。
+- **从手动纠错中学习（默认关闭）**。开启后，在上屏 60 秒内对原输入框进行键盘编辑，VoxType 会在本地读回并提取短词对。同一纠错对在两次独立听写中被确认后进入最低权重热词。词表页可查看和删除单条，常规与输入页可清空。开启学习也允许支持热词的云端 ASR 接收已生效的正确写法。读回要求焦点已确认安全，目前覆盖支持读回的原生控件。`asr_learning_reflect_delay_ms` 表示末次编辑后的空闲等待，默认 2500 毫秒，设为 0 停止观察。
+- **重试上一次录音**。符合条件的网络故障或超时后，30 秒内可从托盘重试。仅对录音焦点已确认安全的听写在内存暂存一段录音。只有确认同一个原生 Edit 或 RichEdit 控件时才自动上屏。浏览器和自绘编辑器按设置复制到剪贴板，也可从托盘「复制上次识别文本」找回。
+- **麦克风与热键试录**。在「常规与输入」开启试录后，按住平时的录音快捷键说话，HUD 会反馈有没有检测到声音。试录只在本地测音量。
 - **豆包会话上下文（`doubao_context_enabled`，默认关闭）**：随会话开始上传最近的对话轮次与热词，线位为官方 SDK 使用的 `extra["context"]`。服务端接受该字段，但 A/B 实测未观察到转写变化，因此保持关闭；不希望把文档文本发给服务端时请保持关闭。
 
 **Audio & Advanced tab**（音频与高级）
@@ -247,7 +251,7 @@ CHANGELOG.md        — 版本变更记录
 <summary><strong>⚠️ 已知限制</strong></summary>
 
 - 本地、百度和 MiMo 在录音结束后输出 final；Qwen、火山引擎和 Doubao IME 可在录音期间显示 partial HUD，最终文本仍在松开后上屏
-- 文本注入以剪贴板 + Ctrl+V（或保护模式 Unicode）为主；当发生焦点丢失、停录后切窗或只读/桌面 Shell/高权限 UIPI 窗口拦截时，非敏感转写会自动保留到剪贴板并给出 HUD 提示，也可通过托盘菜单「复制上次识别文本」随时二次复制
+- VoxType 检测到上屏受阻或失败时，可按设置把符合条件的转写复制到当前剪贴板。关闭剪贴板历史时，可从当前剪贴板或托盘「复制上次识别文本」取回。scrcpy 读取文本只证明它收到了转写，是否上屏以手机输入框为准。
 - 模型文件较大（约 3GB），首次加载需要几秒
 
 </details>
@@ -259,6 +263,7 @@ CHANGELOG.md        — 版本变更记录
 
 **最近更新：**
 
+- **v0.13.3** — 支持 scrcpy 剪贴板保护粘贴，恢复 Codex 桌面端输入框取字，新增短时录音重试、本地试录和键盘编辑后读回
 - **v0.13.1** — 新增注入前目标就绪校验与停录窗口锚点防误投（`copy_to_clipboard_on_failure`、`clipboard_fallback_on_window_switch`），在焦点丢失、切换窗口或目标不可编辑/提权拦截时自动将非敏感文本保留到剪贴板并提示，新增托盘菜单「复制上次识别文本」，并修复 LLM HUD 提示被 200ms 定时器覆盖的问题
 - **v0.11.9** — 不再向浏览器索取无障碍能力（此前会让浏览器一直变慢，只有重启浏览器才恢复），改用可选的 Chrome/Edge 配套扩展经 Native Messaging 读取浏览器内焦点输入框；浏览器路径现在 fail-closed，绝不回退到 UI Automation
 - **v0.11.8** — 新增可选的语音文本清理（标点模式与中英/数字间空格，默认关闭）、从用户自身修改中本地学习、可选的豆包会话上下文上传（默认关闭）；加固共用文本/词表/提示词路径，保证其余后端在默认配置下逐字节不变

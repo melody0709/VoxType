@@ -20,8 +20,10 @@
 #include "volcengine_asr.h"
 #include "hud.h"
 #include "hotkey.h"
+#include "text_injector.h"
 #include "selection_context.h"
 #include "ui_utils.h"
+#include "ui_strings.h"
 #include "engine_local.h"
 #include "app_state.h"
 #include "app_messages.h"
@@ -49,6 +51,90 @@ static bool g_captureConfigStale = false;
 static bool s_hasPendingStopAnchor = false;
 static HWND s_pendingStopRootWindow = nullptr;
 static DWORD s_pendingStopRootPid = 0;
+static HWND s_pendingStopFocus = nullptr;
+static ULONGLONG s_micTestDeadline = 0;
+static bool s_micTestRecording = false;
+static bool s_micTestHeard = false;
+static bool s_micTestOwnsPress = false;
+
+static void FinishMicrophoneTest(const wchar_t* result) {
+    if (!s_micTestDeadline) return;
+    KillTimer(g_mainWindow, kMicrophoneTestTimer);
+    s_micTestDeadline = 0;
+    if (s_micTestRecording) {
+        s_micTestRecording = false;
+        StopAudioCapture();
+        CloseAudioCapture();
+    }
+    if (result) {
+        ShowHud(result);
+        if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 2300, nullptr);
+    } else {
+        HideHud();
+    }
+}
+
+void ToggleMicrophoneTest() {
+    if (s_micTestDeadline) {
+        CancelMicrophoneTest();
+        return;
+    }
+    if (g_recording || IsCapturePendingOnly() || s_micTestOwnsPress ||
+        HasActiveStreamingSession() || g_hudIsRefining) return;
+    s_micTestDeadline = GetTickCount64() + 30000;
+    if (g_hudWindow) KillTimer(g_hudWindow, kHudHideTimer);
+    ShowHud(ui_strings::UiText().hudMicTestReady);
+    SetTimer(g_mainWindow, kMicrophoneTestTimer, 100, nullptr);
+}
+
+void CancelMicrophoneTest() {
+    FinishMicrophoneTest(nullptr);
+}
+
+bool HandleMicrophoneTestHotkey(WPARAM command) {
+    if (!s_micTestDeadline && !s_micTestOwnsPress) return false;
+    if (!s_micTestOwnsPress && command != kHotkeyCaptureBegin && command != kHotkeyRecordingStart) {
+        return false;
+    }
+    const auto& text = ui_strings::UiText();
+    if (command == kHotkeyCaptureBegin) {
+        s_micTestOwnsPress = true;
+    } else if (command == kHotkeyCaptureDiscard) {
+        s_micTestOwnsPress = false;
+    } else if (command == kHotkeyRecordingStart) {
+        s_micTestOwnsPress = true;
+        if (!s_micTestDeadline || s_micTestRecording) return true;
+        std::wstring error;
+        if (!StartAudioCapture(error, nullptr, /*previewOnly=*/true)) {
+            FinishMicrophoneTest(text.hudMicTestError);
+            return true;
+        }
+        s_micTestRecording = true;
+        s_micTestHeard = false;
+        s_micTestDeadline = GetTickCount64() + 10000;
+        ShowHud(text.hudMicTestListening);
+    } else if (command == kHotkeyRecordingStop || command == kHotkeyCapsLockRecordingStop) {
+        s_micTestOwnsPress = false;
+        if (command == kHotkeyCapsLockRecordingStop) RestoreCapsLockState(WasCapsLockOn());
+        if (s_micTestRecording) {
+            FinishMicrophoneTest(s_micTestHeard || g_audioLevel.load() > 0.02f
+                ? text.hudMicTestSignal : text.hudMicTestSilent);
+        }
+    }
+    return true;
+}
+
+void OnMicrophoneTestTimer() {
+    const auto& text = ui_strings::UiText();
+    if (s_micTestRecording && !s_micTestHeard && g_audioLevel.load() > 0.02f) {
+        s_micTestHeard = true;
+        ShowHud(text.hudMicTestSignal);
+    }
+    if (s_micTestDeadline && GetTickCount64() >= s_micTestDeadline) {
+        FinishMicrophoneTest(s_micTestRecording
+            ? (s_micTestHeard ? text.hudMicTestSignal : text.hudMicTestSilent) : nullptr);
+    }
+}
 
 bool GetWasapiUsed() { return s_wasapiUsed; }
 const std::wstring& GetWasapiDeviceName() { return s_wasapiDeviceName; }
@@ -65,8 +151,9 @@ bool IsStopDelayHeldForRepress() { return g_stopDelayHeldForRepress; }
 void SetStopDelayHeldForRepress(bool held) { g_stopDelayHeldForRepress = held; }
 void SetCaptureConfigStale(bool stale) { g_captureConfigStale = stale; }
 
-HWND CaptureEffectiveStopRootWindow(DWORD* processId) {
+HWND CaptureEffectiveStopRootWindow(DWORD* processId, HWND* focusWindow) {
     if (processId) *processId = 0;
+    if (focusWindow) *focusWindow = nullptr;
     HWND fg = GetForegroundWindow();
     if (!fg || !IsWindow(fg)) return nullptr;
     HWND root = selection_context::TopLevelWindow(fg);
@@ -76,28 +163,37 @@ HWND CaptureEffectiveStopRootWindow(DWORD* processId) {
     if (processId) {
         GetWindowThreadProcessId(root, processId);
     }
+    if (focusWindow) {
+        GUITHREADINFO guiInfo{sizeof(guiInfo)};
+        if (GetGUIThreadInfo(GetWindowThreadProcessId(fg, nullptr), &guiInfo) &&
+            selection_context::TopLevelWindow(guiInfo.hwndFocus) == root) {
+            *focusWindow = guiInfo.hwndFocus;
+        }
+    }
     return root;
 }
 
 void CapturePendingStopAnchor() {
     s_hasPendingStopAnchor = true;
-    s_pendingStopRootWindow = CaptureEffectiveStopRootWindow(&s_pendingStopRootPid);
+    s_pendingStopRootWindow = CaptureEffectiveStopRootWindow(&s_pendingStopRootPid, &s_pendingStopFocus);
 }
 
 void ClearPendingStopAnchor() {
     s_hasPendingStopAnchor = false;
     s_pendingStopRootWindow = nullptr;
     s_pendingStopRootPid = 0;
+    s_pendingStopFocus = nullptr;
 }
 
-static void TakeStopAnchor(HWND& outRootWindow, DWORD& outRootPid) {
+static void TakeStopAnchor(HWND& outRootWindow, DWORD& outRootPid, HWND& outFocus) {
     if (s_hasPendingStopAnchor) {
         outRootWindow = s_pendingStopRootWindow;
         outRootPid = s_pendingStopRootPid;
+        outFocus = s_pendingStopFocus;
         ClearPendingStopAnchor();
         return;
     }
-    outRootWindow = CaptureEffectiveStopRootWindow(&outRootPid);
+    outRootWindow = CaptureEffectiveStopRootWindow(&outRootPid, &outFocus);
 }
 
 struct StreamingPartialHudCallbackContext {
@@ -322,6 +418,10 @@ void HandleAudioCaptureFailure(uint64_t generation,
             wasapi ? "wasapi" : "wavein",
             static_cast<unsigned long>(code),
             g_recording ? 1 : 0);
+        return;
+    }
+    if (s_micTestRecording) {
+        FinishMicrophoneTest(ui_strings::UiText().hudMicTestError);
         return;
     }
 
@@ -649,7 +749,8 @@ void StopRecordingSession() {
     }
     HWND stopRootWindow = nullptr;
     DWORD stopRootPid = 0;
-    TakeStopAnchor(stopRootWindow, stopRootPid);
+    HWND stopFocus = nullptr;
+    TakeStopAnchor(stopRootWindow, stopRootPid, stopFocus);
     if (g_mainWindow) {
         KillTimer(g_mainWindow, kRecordingWatchdogTimer);
     }
@@ -700,7 +801,7 @@ void StopRecordingSession() {
         std::unique_ptr<AsrAttemptFinalMessage> deferredFinal =
             CompleteActiveAttemptRecording(attemptId, &pcm,
                                             g_recordingMs, pcm.size(),
-                                            stopRootWindow, stopRootPid);
+                                            stopRootWindow, stopRootPid, stopFocus);
         SetLastPcmBytes(pcm.size());
         if (pcm.size() < 8000) {
             KillTimer(g_mainWindow, kStreamingWatchdogTimer);
@@ -773,7 +874,7 @@ void StopRecordingSession() {
     }
 
     CompleteActiveAttemptRecording(attemptId, &pcm, g_recordingMs, pcm.size(),
-                                   stopRootWindow, stopRootPid);
+                                   stopRootWindow, stopRootPid, stopFocus);
     if (pcm.size() < 8000) {
         asr_diagnostics::CompleteIfMissingFromText(
             recordingConfig, L"Too short", "too_short");
@@ -864,6 +965,8 @@ void OnRecordingWatchdogTimer() {
 }
 
 void OnSessionLock() {
+    CancelMicrophoneTest();
+    s_micTestOwnsPress = false;
     asr_runtime_log::Write("event=session_lock_detected recording=%d", g_recording ? 1 : 0);
     if (g_mainWindow) {
         KillTimer(g_mainWindow, kRecordingWatchdogTimer);

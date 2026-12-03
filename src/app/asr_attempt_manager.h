@@ -63,9 +63,13 @@ std::unique_ptr<AsrAttemptFinalMessage> CompleteActiveAttemptRecording(
     double recordingMs,
     size_t pcmBytes,
     HWND stopRootWindow = nullptr,
-    DWORD stopRootProcessId = 0);
+    DWORD stopRootProcessId = 0,
+    HWND stopFocus = nullptr);
 
 void MarkActiveAttemptFinalHandled(uint64_t attemptId);
+UINT LastAsrRetryRemainingMs();
+bool RetryLastAsr();
+void ClearLastAsrRetry();
 void HandleAsrAttemptFinal(AsrAttemptFinalMessage& msg);
 void HandleStreamingSessionStartFailure(uint64_t attemptId, const Config& primaryConfig, std::wstring errorText);
 

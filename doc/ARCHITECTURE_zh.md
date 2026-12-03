@@ -88,7 +88,7 @@ flowchart LR
 | `src/app/main_window.h` / `src/app/main_window.cpp` | 隐藏主消息窗口、托盘消息调度、热键响应、定时器触发 |
 | `src/app/recording_session_controller.h` / `src/app/recording_session_controller.cpp` | 编排录音生命周期、VAD 裁剪与 ASR 调度的核心状态机 |
 | `src/app/asr_attempt_manager.h` / `src/app/asr_attempt_manager.cpp` | ASR 主备后端重试与分发尝试编排 |
-| `src/app/learning_intake.h` / `src/app/learning_intake.cpp` | 学习链路的 app 层策略：把注入反射与台账（序列、敏感、开关）核对后提取纠正对并落盘。它是"是否学习"的唯一决策点，`text_injector` 只做观察 |
+| `src/app/learning_intake.h` / `src/app/learning_intake.cpp` | 上屏后的限时观察，对同一已验证原生控件的键盘编辑做防抖读回，在本地提取和保存纠错词对 |
 | `src/app/debug_logger.h` / `src/app/debug_logger.cpp` | 调试信息输出与控制台附加管理 |
 | `src/core/llm_refine.h` | LLM 纠错模块：供应商预设/迁移、请求 JSON、端点规范化、有界 WinHTTP 请求和 OpenAI 兼容响应解析（header-only，`llm::` 命名空间） |
 | `src/asr/baidu_asr.h` | 百度智能云 ASR 模块（header-only） |
@@ -301,6 +301,8 @@ Fallback 采用串行策略：primary 先完成自己的 retry/replay，只有�
 
 启用 fallback 时，primary streaming 松手后的 final 预算仍为自适应 6–12 秒，且 session 自己的"等 final"只能吃这一段；主窗口 post-stop watchdog 是**总上限**，在此之上固定加 9000ms 供一次连接/replay 重试使用（上限 45000ms）。上述额度与预留统一由 `ComputeCloudAsrPostStopWatchdogMs()` 提供；`qwen_free`（ASR + bundled 后处理两段）与 `volcengine`（opening 守卫）保留各自的多相位预算。provider 内部 batch/recorded request 使用独立且更长的预算。
 
+托盘手动重试仅保留一段因网络故障或超时失败的录音，内存保留 30 秒。录音焦点须确认安全，音频范围为 8,000 字节到 2 MiB，选区改写不参与。重试沿用最终报错的后端，关闭焦点字段和会话历史上下文。火山引擎使用独立连接。自动上屏仅限可确认仍为同一原生 Edit 或 RichEdit 的目标，并核对停录根 HWND 和 PID。浏览器及自绘编辑器走转写找回，因为共用的 HWND 无法标识原输入框。
+
 这笔预留**并不能**让长录音的 replay 真正跑完，代码也不再把这句话当成前提。replay 保持 primary 的实时节奏（burst 上传会触发服务端背压），所以重发一段 30 秒录音要约 30 秒，而预留只有 9000ms。因此 `StreamingAsrSessionBase::ShouldStartFailureReplay()`（底层是 `CloudAsrReplayFitsInBudget()`）会在**失败路径**的 replay 之前检查剩余停录预算，装不下就跳过，让已完成的主流程错误立即抵达 fallback handler，而不是让 attempt 一直挂到外层看门狗 Abort。9000ms 预留下的可达窗口约为**音频 1.5 秒以内**。空结果路径的 replay **有意不门控** —— 跳过它会把一次可疑的空 final 变成 `No speech detected` 且不给 fallback 机会。
 
 结构化运行时日志与 provider 详细日志的开启条件不同。`voxtype_asr_runtime.log` 在 Debug Mode 打开、**或**诊断音频模式非 `off`、**或**千问 IME Free 调试开关打开时写入 —— 诊断音频刻意只打开这条有界的结构化日志，不暴露 provider 报文。而 provider 详细日志（`volc_asr_debug.log`、`mai_asr_debug.log`、`qwen_asr_debug.log`）仍需显式打开 Debug Mode。
@@ -340,14 +342,16 @@ models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8/model.
 
 1. **微信**（`Weixin.exe`）：`WM_CHAR` 逐字符发送（微信自定义 Qt 控件拦截 Ctrl+V）
 2. **标准 Edit/RichEdit/Scintilla 控件**：开启“保留原剪贴板”时通过 `SendMessageCallbackW` 发送 `WM_PASTE`，完成回调后恢复；关闭时写入整段文本并发送 Ctrl+V，并沿用旧版粘贴前临时切换前台 IME 为英文的处理，转写保留在剪贴板历史中。保护模式下粘贴尚未完成时，普通听写输入走 Unicode，避免覆写正在消费的剪贴板；选区改写拒绝第二次编辑。
-3. **其他应用**：默认使用同一套剪贴板、Ctrl+V 与 IME 处理；开启“保留原剪贴板”时改用 `SendInput` + `KEYEVENTF_UNICODE`，不改剪贴板或 IME 状态。
+3. **其他应用**在快速模式走剪贴板快捷键，在保护模式走 `SendInput` 和 `KEYEVENTF_UNICODE`。scrcpy 保护粘贴默认用 Ctrl+V，使用 `--no-clipboard-autosync` 时走专用粘贴快捷键。左 Alt+V 通过扫描码发送，也支持配置左 Ctrl+V。开启 `--legacy-paste` 时，非 ASCII 转写在两种模式下均走找回。
+   - 只有捕获的 scrcpy 窗口能触发第一次读取，读取定时器设为 500 ms。双向同步时，读取后将排除历史的文本再保留 500 ms，供 scrcpy 跳过内容相同的回传。关闭同步时在下一次定时器触发时恢复。两种路径均核对剪贴板所有权和序列号。scrcpy 的独立后续写入仍可能进入 Win+V。读取只证明文本交给了 scrcpy，手机输入框是否写入仍需核对。
+   - 剪贴板快照依赖 STA OLE。WASAPI 在 UI 线程以 STA 初始化设备，停录后设备保活期间也能做剪贴板快照。采集线程仍以 MTA 初始化。
 4. **Force Unicode Input**（可选）：所有目标都走 Unicode（同样受注入前目标守卫约束）。发送失败会反馈；API 发送/完成成功不等于目标接受了文本（例如只读控件可忽略 `WM_PASTE`）。
 5. **注入前目标守卫与剪贴板兜底**（`AssessInjectionTarget`、`PasteTextImeAwareWithOutcome`、`CopyTextToClipboardFallback`）：
    - **停录锚点捕获**：`recording_session_controller` / `asr_attempt_manager` / `asr_dispatcher` 在停止录音时记录前台顶层窗口与进程 PID（`stopRootWindow` / `stopRootProcessId`），过滤 `VoxType.Main`、`VoxType.Hud` 与隐藏窗口，并在 150ms 误触重按或看门狗取消时清理过期锚点。
    - **投递前可输入性校验**：依次检查前台窗口是否存在（`NoForegroundWindow`）、活跃顶层窗口是否已偏离有效 `IsWindow` 停录锚点（`WindowSwitchedAfterStop`，同时校验 `HWND` 与 PID）、是否落在非可编辑 Windows Shell 界面（`NonEditableShellSurface`，放行资源管理器/桌面重命名 `Edit` 与 `VoxType.Settings`）、目标进程完整性级别/UIAccess 是否高于当前进程（`BlockedByUipi`），以及 `GetFocus` 是否指向禁用或带 `ES_READONLY` 的 `Edit`/`RichEdit` 控件（`DisabledOrReadOnlyControl`）。
    - **自动转存剪贴板**：当注入被拦截或失败且配置允许时（`copy_to_clipboard_on_failure`，以及针对 `WindowSwitchedAfterStop` 的 `clipboard_fallback_on_window_switch`），`main_window::DeliverFinalTextToTarget` 会区分“已复制”和“等待上次粘贴”。`CopyTextToClipboardFallback` 返回 `ClipboardCopyStatus`（`Failed` / `Pending` / `Copied`）。旧 `WM_PASTE` 未完成时始终禁止覆写剪贴板，即使所有者已改变；完成回调仅在原所有者与序列号仍匹配时执行排队复制，否则保留外部复制并提示从托盘找回转写。退出时不改动仍供旧粘贴读取的剪贴板内容。
-   - **隐私边界**：仅 `t0` `kSensitiveProbeSensitive` 与 `t3` `IsCurrentFocusWin32Password()`（仅 Win32 `ES_PASSWORD`，不调用 UIA）会阻止剪贴板兜底与托盘 `s_lastCopyableTranscript`；非明确的 `Unknown` 探针（如未配对的浏览器窗口）有意采用 fail-open 放行剪贴板兜底，因为识别已经发生，切窗或失焦时丢弃普通文本会迫使用户重录。
-   - **手动二次复制**：每次成功投递或兜底保留的非敏感转写还会保存在内存中，供托盘菜单「复制上次识别文本」（`ID_TRAY_COPY_LAST_TRANSCRIPT`）随时再次复制。
+   - **隐私边界**。录音开始明确识别到密码框、投递前浏览器明确识别到密码框，或当前控件带 Win32 `ES_PASSWORD`，都会挡住剪贴板兜底和托盘找回。未配对浏览器等未知状态仍允许找回转写。录音重试和自动学习要求有明确的安全证据。
+   - **手动二次复制**。符合条件的转写保存在内存中。剪贴板兜底关闭或复制失败时，仍可从托盘「复制上次识别文本」找回。保护模式下，自动兜底和手动复制都会标记文本排除 Windows 剪贴板历史。
 
 保护模式的快照在写入前将各格式实体化到独立的 Shell 数据对象。内存、快照或隐私标记准备失败时不发布正文；恢复失败且临时内容仍属于 VoxType 时持续重试。快速模式为避免富文本或延迟渲染格式拖慢日常粘贴，刻意跳过完整快照；虽然先分配正文并检查 `EmptyClipboard`，但清空成功后若 `SetClipboardData` 罕见失败，旧剪贴板仍可能丢失，快速模式不能承诺回滚。`CloseClipboard` 可能合成格式并提高序列号，因此在关闭后读取最终序列号并再次检查所有者。恢复前发现序列号或所有者改变就放弃；但检查与 OLE 恢复不是对外部同时复制的原子操作。恢复失败首次及随后每分钟、粘贴 10 秒未完成及随后每分钟写一次无正文的有界诊断日志。目标程序始终不完成粘贴时，临时内容可能保留到退出；固定延迟不作为已消费的证明。
 
@@ -428,7 +432,7 @@ Portable 包通过 `<app-root>\portable.flag` 识别，并继续使用解压目�
 - `asr_backend`：当前 ASR 后端（`local`、`baidu`、`volcengine`、`qwen`、`mimo`、`doubao_ime` 或 `qwen_free`）。
 - `fallback_asr_backend`：可选串行 fallback（`none`、`local`、`baidu`、`qwen`、`mimo`、`doubao_ime` 或 `qwen_free`），必须与 `asr_backend` 不同；火山引擎不是 fallback target。
 - `diagnostic_audio_mode`：全部 ASR provider/stage 共用的录音诊断策略（`off`、`failures` 或 `all`），默认 `off`。
-- `restore_clipboard_after_paste`：是否保护原剪贴板（默认 `false`）。General 页以相反语义展示“Fast paste + clipboard history”，默认勾选；勾选时优先整段写入剪贴板并发送 Ctrl+V，转写可进入 Win+V；未勾选时对自绘控件使用 Unicode，对标准控件在完成回调后恢复原剪贴板。只有保护模式会对部分写入失败执行回滚，微信始终使用 `WM_CHAR`。已有配置值在界面改名后保持原有含义。
+- `restore_clipboard_after_paste` 控制是否保护原剪贴板（默认 `false`）。常规页以相反语义展示「快速粘贴 + 剪贴板历史」，默认勾选。勾选时，走剪贴板的转写可进入 Win+V。未勾选时，标准控件和 scrcpy 走剪贴板恢复，其他自绘控件走 Unicode，微信走 `WM_CHAR`。
 - `copy_to_clipboard_on_failure`：当文本注入被目标守卫拦截或注入失败时，是否自动将非敏感转写保留到剪贴板（默认 `true`）。
 - `clipboard_fallback_on_window_switch`：是否在停止录音到投递上屏之间检测顶层窗口切换，并在切换后自动改存剪贴板而不误打入新窗口（默认 `true`）。
 - `qwen_*`：Qwen ASR 的三种 profile、北京 Audio 3 HTTP/WSS 地址、语言提示、词汇 JSON、语义标点、句间静音、多阈值、heartbeat、噪声阈值和 chunk 配置。上下文增强是三个相互独立的开关——`qwen_enable_input_context`（焦点输入框）、`qwen_history_context` 与 `qwen_history_context_rounds`（来自 `src/core/asr_history.*` 的最近最终转写，1–5 轮，默认开启），以及火山引擎对应项 `volc_enable_input_context` / `volc_enable_context` + `volc_context_history` / `volc_reuse_vocabulary`。焦点字段快照仅在运行时存在，不持久化。旧 realtime 的 turn detection 仍固定 Manual，不再持久化。

@@ -18,6 +18,9 @@ enum class InjectionFailureReason {
     WindowSwitchedAfterStop,   // t2 (stop) -> t3 (deliver) top-level foreground window changed or destroyed
     SensitiveTarget,           // t3 probe explicitly reports a password control
     NoTextFocus,               // browser document is focused, but no element holds text focus
+    RetryTargetUnverified,
+    UnsupportedScrcpyPasteShortcut, // one-way scrcpy paste has no supported modifier
+    ScrcpyLegacyPaste,
     SelectionRewriteSkipped,   // ReplaceSelectionTextImeAware skipped due to selection/focus change
     DeliveryFailed,            // SendInput / PostMessageW / PasteViaClipboard failed
 };
@@ -28,7 +31,10 @@ struct InjectionOutcome {
     bool delivered = false;
     bool copiedToClipboard = false;
     bool clipboardCopyPending = false;
+    bool clipboardReadPending = false;
+    bool inputUnverified = false;
     bool skippedDueToPassword = false;
+    uint64_t injectionSequence = 0;
     InjectionFailureReason reason = InjectionFailureReason::None;
     std::wstring detail;
 };
@@ -43,17 +49,20 @@ struct InjectionContext {
     bool confirmedSensitiveAtStart = false; // explicit password hit at t0 (NOT fail-closed)
     bool llmApplied = false;              // text came back from the LLM refine path
     bool capturePreSelection = false;     // snapshot the selection before typing
-    DWORD reflectionDelayMs = 0;          // 0 disables the read-back worker
     HWND stopRootWindow = nullptr;        // t2 top-level foreground window anchor
     DWORD stopRootProcessId = 0;          // t2 process ID to guard against HWND reuse
+    HWND verifiedDeliveryFocus = nullptr; // required focus for a delayed manual retry
     bool copyToClipboardOnFailure = true;
+    uint64_t attemptId = 0;
     bool fallbackOnWindowSwitch = true;
     // Unknown focus/editability states continue through the legacy input path.
     bool confirmedSensitiveAtDelivery = false;
     bool confirmedNoTextFocusAtDelivery = false;
+    bool retryTargetUnverified = false;
 };
 
-bool SendUnicodeText(const std::wstring& text, HWND expectedForeground = nullptr);
+bool SendUnicodeText(const std::wstring& text, HWND expectedForeground = nullptr,
+                     HWND requiredFocus = nullptr);
 bool PasteTextImeAware(const std::wstring& text,
                        bool forceUnicodeInput = false,
                        const InjectionContext* context = nullptr);
@@ -79,6 +88,7 @@ bool IsCapsLockOn();
 void SendCapsLockTap();
 void RestoreCapsLockState(bool wasOn);
 void OnClipboardRestoreTimer();
+void OnClipboardRenderFormat(UINT format);
 void CleanupClipboardOnExit();
 
 }  // namespace platform

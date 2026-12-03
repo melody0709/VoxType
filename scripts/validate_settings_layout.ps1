@@ -261,6 +261,15 @@ if ($generalBottom -gt $tabContentBottom) {
 if (($groupX + $groupWidth) -gt $workAreaRight) {
     throw 'General group exceeds the Settings design width'
 }
+$micTestX = Get-UiInt 'GeneralMicTestOffsetX'
+$micTestW = Get-UiInt 'GeneralMicTestW'
+$fastPasteRight = (Get-UiInt 'GeneralRestoreClipboardOffsetX') + (Get-UiInt 'GeneralRestoreClipboardW')
+if ($fastPasteRight -gt $micTestX -or ($contentLeft + $micTestX + $micTestW) -gt ($groupX + $groupWidth)) {
+    throw 'Microphone test button overlaps Fast paste or exceeds the input group width'
+}
+if (((Get-UiInt 'GeneralInputCheckOffsetY') + $actionBtnH) -gt (Get-UiInt 'GeneralCleanupRowOffsetY')) {
+    throw 'Microphone test button overlaps the voice cleanup row'
+}
 # Merged "Shortcut & Startup" group stacks three rows (hotkey, single-line hint,
 # startup checkbox). The rows must clear each other and stay inside the group:
 # folding the old standalone Startup group in is what freed the Language group's
@@ -620,6 +629,14 @@ if ($llmVocabularyInjectW -lt 260) {
     throw 'LLM vocabulary checkbox does not leave room for its English label'
 }
 
+$vocabLearnedRight = $contentLeft + (Get-UiInt 'VocabLearnedLabelW') +
+    (Get-UiInt 'VocabLearnedComboW') + (Get-UiInt 'VocabLearnedActionGap') + (Get-UiInt 'VocabLearnedDeleteW')
+$vocabLearnedBottom = $firstRowY + $actionBtnH + 10 + (Get-UiInt 'VocabEditorGroupH') + 8 +
+    (Get-UiInt 'VocabLearnedRowOffsetY') + $actionBtnH
+if ($vocabLearnedRight -gt $workAreaRight -or $vocabLearnedBottom -gt $tabContentBottom) {
+    throw 'Learned corrections row exceeds the Vocabulary tab work area'
+}
+
 # The scaling loop below multiplies both sides of each inequality by the same
 # factor, so it can never fail once the unscaled checks pass. It is kept for
 # historical parity only: the real low-DPI defence is the 96 DPI screenshot pass.
@@ -627,6 +644,9 @@ foreach ($dpi in @(96, 144, 192, 288)) {
     $scale = $dpi / 144.0
     if ((Scale $generalBottom $scale) -gt (Scale $tabContentBottom $scale)) {
         throw "Tab 1 overlaps the tab work-area bottom at $dpi DPI"
+    }
+    if ((Scale $vocabLearnedBottom $scale) -gt (Scale $tabContentBottom $scale)) {
+        throw "Learned corrections overlap the tab work-area bottom at $dpi DPI"
     }
     if ((Scale $advancedBottom $scale) -gt (Scale $tabContentBottom $scale)) {
         throw "Tab 5 overlaps the tab work-area bottom at $dpi DPI"

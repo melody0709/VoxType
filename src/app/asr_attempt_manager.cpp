@@ -35,6 +35,8 @@
 #include <condition_variable>
 #include <chrono>
 #include <mutex>
+#include <optional>
+#include <system_error>
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -120,6 +122,7 @@ void RefineWithLlmAsync(const AsrFinalMessage& finalMessage) {
         }
         auto* msg = new LlmFinalMessage;
         msg->attemptId = finalMessage.attemptId;
+        msg->manualRetry = finalMessage.manualRetry;
         msg->allowCancelledAttempt = finalMessage.allowCancelledAttempt;
         msg->bundledPostProcessApplied = finalMessage.bundledPostProcessApplied;
         msg->text = std::move(refined.text);
@@ -132,6 +135,7 @@ void RefineWithLlmAsync(const AsrFinalMessage& finalMessage) {
         msg->selection = finalMessage.selection;
         msg->stopRootWindow = finalMessage.stopRootWindow;
         msg->stopRootProcessId = finalMessage.stopRootProcessId;
+        msg->retryStopFocus = finalMessage.retryStopFocus;
         if (!PostMessageW(g_mainWindow, kLlmResultMessage, 0, reinterpret_cast<LPARAM>(msg))) {
             delete msg;
         }
@@ -219,8 +223,8 @@ static std::unique_ptr<IStreamingAsrSession> CreateStreamingSessionForOneShot(
         return CreateQwenFreeStreamingSession(config, g_mainWindow, nullptr, nullptr, {});
     }
     if (config.asrBackend == L"volcengine") {
-        VolcengineResetForNewSession();
-        return CreateVolcengineStreamingSession(config, g_mainWindow, nullptr, nullptr);
+        return CreateVolcengineStreamingSession(config, g_mainWindow, nullptr, nullptr,
+                                                /*isolatedConnection=*/true);
     }
     return nullptr;
 }
@@ -354,6 +358,12 @@ static void LogAsrResultEvent(const char* event,
         accepted ? 1 : 0);
 }
 
+static void FinishManualRetryOffer(uint64_t attemptId, const Config& config,
+                                   AsrResultClassification result,
+                                   std::shared_ptr<const std::vector<BYTE>> pcm = {},
+                                   bool selectionRewrite = false,
+                                   ULONGLONG expiresAt = 0);
+
 void RecognizeAsync(const std::vector<BYTE>& pcm,
                     uint64_t attemptId,
                     Config config,
@@ -376,6 +386,7 @@ void RecognizeAsync(const std::vector<BYTE>& pcm,
         metadata.stopRootProcessId = stopRootProcessId;
 
         const AsrResultClassification primaryClassification = ClassifyAsrResult(selectedResult.text);
+        AsrResultClassification finalClassification = primaryClassification;
         const bool primaryAccepted = ShouldAcceptFinalMessage(attemptId);
         LogAsrResultEvent("primary_final", attemptId, config.asrBackend,
                           primaryClassification, "batch", primaryStartTick, primaryAccepted);
@@ -404,6 +415,7 @@ void RecognizeAsync(const std::vector<BYTE>& pcm,
             resultConfig = fallbackConfig;
 
             const AsrResultClassification fallbackClassification = ClassifyAsrResult(fallbackResult.text);
+            finalClassification = fallbackClassification;
             const bool fallbackAccepted = ShouldAcceptFinalMessage(attemptId);
             LogAsrResultEvent("fallback_final", attemptId, fallbackConfig.asrBackend,
                               fallbackClassification, "batch", fallbackStartTick, fallbackAccepted);
@@ -433,6 +445,7 @@ void RecognizeAsync(const std::vector<BYTE>& pcm,
         }
         ApplyAsrSessionSideEffects(selectedResult);
         ApplyBatchResultMetrics(resultConfig, selectedResult);
+        FinishManualRetryOffer(attemptId, resultConfig, finalClassification);
         DispatchAsrFinalText(g_mainWindow, selectedResult.text, resultConfig,
                              RefineWithLlmAsync, GetLastRawAsrTextPtr(), metadata);
     }).detach();
@@ -467,11 +480,133 @@ struct RecognitionAttemptContext {
     SelectionContext selection;
     HWND stopRootWindow = nullptr;
     DWORD stopRootProcessId = 0;
+    HWND stopFocus = nullptr;
 };
 
 static std::atomic<uint64_t> g_asrAttemptSeq{0};
 static std::mutex g_asrAttemptMutex;
 static RecognitionAttemptContext g_activeAttempt;
+
+namespace {
+
+struct FailedRecording {
+    Config config;
+    std::shared_ptr<const std::vector<BYTE>> pcm;
+    HWND stopRootWindow = nullptr;
+    DWORD stopRootProcessId = 0;
+    HWND stopFocus = nullptr;
+    ULONGLONG expiresAt = 0;
+};
+
+std::optional<FailedRecording> s_failedRecording;
+
+UINT RetryRemainingMsLocked() {
+    if (!s_failedRecording) return 0;
+    const auto now = GetTickCount64();
+    if (now >= s_failedRecording->expiresAt) {
+        s_failedRecording.reset();
+        return 0;
+    }
+    return static_cast<UINT>(s_failedRecording->expiresAt - now);
+}
+
+} // namespace
+
+static void FinishManualRetryOffer(uint64_t attemptId, const Config& config,
+                                   AsrResultClassification result,
+                                   std::shared_ptr<const std::vector<BYTE>> pcm,
+                                   bool selectionRewrite,
+                                   ULONGLONG expiresAt) {
+    std::lock_guard lock(g_asrAttemptMutex);
+    if (g_activeAttempt.id != attemptId || g_activeAttempt.invalidated) return;
+    if (!pcm) pcm = std::move(g_activeAttempt.pcm);
+    DWORD currentPid = 0;
+    const bool authorized = g_activeAttempt.stopRootWindow &&
+        GetWindowThreadProcessId(g_activeAttempt.stopRootWindow, &currentPid) &&
+        currentPid == g_activeAttempt.stopRootProcessId &&
+        !input_context::MustSkipHistoryForFocus(config.asrSensitiveProbe);
+    if (!IsManualAsrRetryEligible(result, authorized, selectionRewrite, pcm ? pcm->size() : 0)) {
+        return;
+    }
+    const auto now = GetTickCount64();
+    if (expiresAt && now >= expiresAt) return;
+    s_failedRecording = FailedRecording{config, std::move(pcm), g_activeAttempt.stopRootWindow,
+                                        g_activeAttempt.stopRootProcessId,
+                                        g_activeAttempt.stopFocus,
+                                        expiresAt ? expiresAt : now + kAsrManualRetryLifetimeMs};
+}
+
+UINT LastAsrRetryRemainingMs() {
+    std::lock_guard lock(g_asrAttemptMutex);
+    return RetryRemainingMsLocked();
+}
+
+void ClearLastAsrRetry() {
+    std::lock_guard lock(g_asrAttemptMutex);
+    s_failedRecording.reset();
+}
+
+bool RetryLastAsr() {
+    FailedRecording failed;
+    uint64_t attemptId = 0;
+    {
+        std::lock_guard lock(g_asrAttemptMutex);
+        if (!RetryRemainingMsLocked()) return false;
+        failed = std::move(*s_failedRecording);
+        s_failedRecording.reset();
+        attemptId = ++g_asrAttemptSeq;
+        g_activeAttempt = {};
+        g_activeAttempt.id = attemptId;
+        g_activeAttempt.recordingStopped = true;
+        g_activeAttempt.finalHandled = true;
+        g_activeAttempt.stopRootWindow = failed.stopRootWindow;
+        g_activeAttempt.stopRootProcessId = failed.stopRootProcessId;
+        g_activeAttempt.stopFocus = failed.stopFocus;
+    }
+    injection_ledger::Invalidate();
+    failed.config.asrAttemptId = attemptId;
+    failed.config.clipboardFallbackOnWindowSwitch = true;
+    failed.config.qwenFreeRewriteEnabled = false;
+    // The tray or a different document may hold focus by the time replay starts.
+    failed.config.qwenEnableInputContext = false;
+    failed.config.qwenHistoryContext = false;
+    failed.config.qwenEnableContinueContext = false;
+    failed.config.qwenInputContextSnapshot.clear();
+    failed.config.qwenContextHistoryTurns.clear();
+    failed.config.volcEnableInputContext = false;
+    failed.config.volcEnableContext = false;
+    failed.config.doubaoContextEnabled = false;
+    try {
+        std::jthread([attemptId, failed] {
+            if (!IsActiveAsrAttempt(attemptId)) return;
+            const auto result = RunConfiguredAsrOnce(failed.config, *failed.pcm, {});
+            if (!IsActiveAsrAttempt(attemptId)) return;
+            ApplyAsrSessionSideEffects(result);
+            ApplyBatchResultMetrics(failed.config, result);
+            FinishManualRetryOffer(attemptId, failed.config, ClassifyAsrResult(result.text),
+                                   failed.pcm, false, failed.expiresAt);
+            AsrFinalMetadata metadata;
+            metadata.attemptId = attemptId;
+            metadata.manualRetry = true;
+            metadata.bundledPostProcessApplied = result.bundledPostProcessApplied;
+            metadata.stopRootWindow = failed.stopRootWindow;
+            metadata.stopRootProcessId = failed.stopRootProcessId;
+            metadata.retryStopFocus = failed.stopFocus;
+            DispatchAsrFinalText(g_mainWindow, result.text, failed.config,
+                                 RefineWithLlmAsync, GetLastRawAsrTextPtr(), metadata);
+        }).detach();
+    } catch (const std::system_error&) {
+        std::lock_guard lock(g_asrAttemptMutex);
+        if (g_activeAttempt.id == attemptId && !g_activeAttempt.cancelled &&
+            !g_activeAttempt.invalidated && GetTickCount64() < failed.expiresAt) {
+            s_failedRecording = std::move(failed);
+        }
+        asr_runtime_log::Write("event=manual_retry_worker_start_failed attempt=%llu",
+                               static_cast<unsigned long long>(attemptId));
+        return false;
+    }
+    return true;
+}
 
 uint64_t BeginAsrAttempt(const Config& config, SelectionContext selection) {
     // A new recording ends the lifetime of the previous injection: undo and the
@@ -562,6 +697,7 @@ uint64_t BeginAsrAttempt(const Config& config, SelectionContext selection) {
     {
         std::lock_guard<std::mutex> lock(g_asrAttemptMutex);
         supersededAttemptId = g_activeAttempt.id;
+        s_failedRecording.reset();
         g_activeAttempt = {};
         g_activeAttempt.id = attemptId;
         g_activeAttempt.primaryConfig = std::move(attemptConfig);
@@ -657,7 +793,10 @@ void CancelActiveAsrAttempt(uint64_t attemptId, bool invalidate) {
         std::lock_guard<std::mutex> lock(g_asrAttemptMutex);
         if (attemptId != 0 && g_activeAttempt.id == attemptId) {
             g_activeAttempt.cancelled = true;
-            if (invalidate) g_activeAttempt.invalidated = true;
+            if (invalidate) {
+                g_activeAttempt.invalidated = true;
+                s_failedRecording.reset();
+            }
             changed = true;
         }
     }
@@ -674,7 +813,8 @@ std::unique_ptr<AsrAttemptFinalMessage> CompleteActiveAttemptRecording(
     double recordingMs,
     size_t pcmBytes,
     HWND stopRootWindow,
-    DWORD stopRootProcessId) {
+    DWORD stopRootProcessId,
+    HWND stopFocus) {
     std::unique_ptr<AsrAttemptFinalMessage> deferred;
     std::shared_ptr<const std::vector<BYTE>> capturedPcm;
     bool completed = false;
@@ -685,6 +825,7 @@ std::unique_ptr<AsrAttemptFinalMessage> CompleteActiveAttemptRecording(
             g_activeAttempt.stoppedTick = GetTickCount64();
             g_activeAttempt.stopRootWindow = stopRootWindow;
             g_activeAttempt.stopRootProcessId = stopRootProcessId;
+            g_activeAttempt.stopFocus = stopFocus;
             if (pcm) {
                 capturedPcm = std::make_shared<const std::vector<BYTE>>(*pcm);
                 g_activeAttempt.pcm = capturedPcm;
@@ -909,6 +1050,7 @@ static void DispatchStreamingFallbackAsync(uint64_t attemptId,
         }
         ApplyAsrSessionSideEffects(selectedResult);
         ApplyBatchResultMetrics(fallbackConfig, selectedResult);
+        FinishManualRetryOffer(attemptId, fallbackConfig, fallbackClassification, pcm);
         DispatchAsrFinalText(g_mainWindow, selectedResult.text, fallbackConfig,
                              RefineWithLlmAsync, GetLastRawAsrTextPtr(), metadata);
     }).detach();
@@ -1027,6 +1169,8 @@ void HandleAsrAttemptFinal(AsrAttemptFinalMessage& msg) {
     metadata.selection = std::move(selection);
     metadata.stopRootWindow = stopRootWindow;
     metadata.stopRootProcessId = stopRootProcessId;
+    FinishManualRetryOffer(msg.attemptId, resultConfig, primaryClassification, std::move(pcm),
+                           selectionRewriteRequested);
     DispatchAsrFinalText(g_mainWindow, primaryText, resultConfig,
                          RefineWithLlmAsync, GetLastRawAsrTextPtr(), metadata);
 }
@@ -1039,9 +1183,10 @@ void HandleStreamingSessionStartFailure(uint64_t attemptId,
     double recordingMs = static_cast<double>(GetTickCount64() - GetSessionStartTick());
     SetLastPcmBytes(pcm.size());
     DWORD stopRootPid = 0;
-    HWND stopRootWindow = CaptureEffectiveStopRootWindow(&stopRootPid);
+    HWND stopFocus = nullptr;
+    HWND stopRootWindow = CaptureEffectiveStopRootWindow(&stopRootPid, &stopFocus);
     CompleteActiveAttemptRecording(attemptId, &pcm, recordingMs, pcm.size(),
-                                   stopRootWindow, stopRootPid);
+                                   stopRootWindow, stopRootPid, stopFocus);
 
     AsrAttemptFinalMessage message;
     message.attemptId = attemptId;

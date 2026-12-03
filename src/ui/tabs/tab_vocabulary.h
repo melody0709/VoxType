@@ -5,6 +5,7 @@
 #endif
 
 #include "settings_tab_base.h"
+#include "learning_store.h"
 #include <vector>
 
 namespace ui_tab {
@@ -21,8 +22,10 @@ public:
 private:
     void AddVocabControl(HWND hwnd) { if (hwnd) m_controls.push_back(hwnd); }
     void UpdateStatusFromText(HWND parent, std::wstring_view text);
+    void RefreshLearnedCorrections(HWND parent);
 
     std::vector<HWND> m_controls;
+    std::vector<learning_store::Entry> m_learned;
 };
 
 } // namespace ui_tab

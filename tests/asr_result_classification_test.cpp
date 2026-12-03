@@ -96,6 +96,18 @@ Config MakeConfig(const std::wstring& primaryBackend, const wchar_t* fallbackBac
 } // namespace
 
 int main() {
+    const auto networkFailure = ClassifyAsrResult(L"ASR failed: connection lost");
+    Expect(IsManualAsrRetryEligible(networkFailure, true, false, 8000),
+           "a network error on a verified ordinary recording can be retried");
+    Expect(!IsManualAsrRetryEligible(networkFailure, false, false, 8000) &&
+           !IsManualAsrRetryEligible(networkFailure, true, true, 8000) &&
+           !IsManualAsrRetryEligible(networkFailure, true, false, 7999),
+           "unverified targets, replacement commands and short PCM cannot be retained");
+    for (const auto* text : {L"cancelled", L"No speech detected", L"ASR failed: missing API key",
+                             L"ASR failed: HTTP 429 insufficient quota"}) {
+        Expect(!IsManualAsrRetryEligible(ClassifyAsrResult(text), true, false, 32000),
+               "cancellation, no speech and authentication errors do not offer retry");
+    }
     // 1) 看门狗文案：对所有后端都必须被分类为运维错误，并且能触发回退。
     //    这是本缺陷的直接回归护栏。
     for (const WatchdogCase& item : kWatchdogCases) {

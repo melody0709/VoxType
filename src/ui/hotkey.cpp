@@ -330,6 +330,30 @@ void FinishCapsLockHotkeyPress() {
     }
 }
 
+static bool s_learningEditNotifications = false;
+
+void SetLearningEditNotifications(bool enabled) {
+    s_learningEditNotifications = enabled;
+}
+
+static bool IsLearningEditKey(UINT key) {
+    if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) return false;
+    const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    if (alt && !(GetAsyncKeyState(VK_RMENU) & 0x8000)) return false;
+    if (ctrl && !alt) {
+        return key == 'V' || key == 'X' || key == 'Z' || key == 'Y' ||
+               key == VK_BACK || key == VK_DELETE;
+    }
+    return (key >= '0' && key <= '9') || (key >= 'A' && key <= 'Z') ||
+           (key >= VK_NUMPAD0 && key <= VK_DIVIDE) ||
+           (key >= VK_OEM_1 && key <= VK_OEM_3) ||
+           (key >= VK_OEM_4 && key <= VK_OEM_8) ||
+           key == VK_OEM_102 || key == VK_PROCESSKEY || key == VK_SPACE ||
+           key == VK_BACK || key == VK_DELETE ||
+           (key == VK_INSERT && (GetAsyncKeyState(VK_SHIFT) & 0x8000));
+}
+
 LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam) {
     if (code == HC_ACTION && s_resumeDeferred) {
         const bool isKeyUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
@@ -397,6 +421,12 @@ LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam) {
                 PostHotkeyRecordingCommand(kHotkeyRecordingStop);
                 return 1;
             }
+        }
+        if (s_learningEditNotifications && event &&
+            (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) && !(event->flags & LLKHF_INJECTED) &&
+            (event->vkCode == VK_RETURN || IsLearningEditKey(event->vkCode))) {
+            PostMessageW(GetHotkeyTargetWindow(), kLearningEditMessage,
+                         event->vkCode == VK_RETURN && !(GetAsyncKeyState(VK_SHIFT) & 0x8000), 0);
         }
     }
     return CallNextHookEx(s_keyboardHook, code, wParam, lParam);

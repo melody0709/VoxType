@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <mutex>
 
 namespace learning_store {
@@ -140,7 +141,8 @@ bool WriteUnlocked(const std::vector<Entry>& entries) {
                    ",\"last\":" + std::to_string(entry.lastMs) + "}\n";
     }
 
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+    const std::wstring pending = path + L".tmp";
+    HANDLE file = CreateFileW(pending.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     size_t offset = 0;
@@ -155,7 +157,10 @@ bool WriteUnlocked(const std::vector<Entry>& entries) {
         offset += written;
     }
     CloseHandle(file);
-    return ok;
+    if (ok && MoveFileExW(pending.c_str(), path.c_str(),
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFileW(pending.c_str());
+    return false;
 }
 
 } // namespace
@@ -219,6 +224,17 @@ bool Clear() {
     return true;
 }
 
+bool Remove(const std::wstring& original, const std::wstring& corrected) {
+    std::lock_guard lock(g_mutex);
+    LoadingPolicy policy;
+    policy.maxPairs = (std::numeric_limits<size_t>::max)();
+    auto entries = LoadUnlocked(policy);
+    if (!std::erase_if(entries, [&](const Entry& entry) {
+            return entry.original == original && entry.corrected == corrected;
+        })) return false;
+    return WriteUnlocked(entries);
+}
+
 size_t Count(const LoadingPolicy& policy) {
     return Load(policy).size();
 }
@@ -227,6 +243,7 @@ std::vector<std::pair<std::wstring, int>> WeightedWords(size_t maxEntries,
                                                        const LoadingPolicy& policy) {
     std::vector<std::pair<std::wstring, int>> words;
     for (const Entry& entry : Load(policy)) {
+        if (entry.hits < kRequiredObservations) continue;
         if (maxEntries != 0 && words.size() >= maxEntries) break;
         words.emplace_back(entry.corrected, entry.weight);
     }

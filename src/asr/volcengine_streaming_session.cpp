@@ -108,11 +108,15 @@ public:
     VolcengineStreamingSessionImpl(Config config,
                                    HWND targetWindow,
                                    AsrLlmRefineFn refineFn,
-                                   std::wstring* lastRawAsrText)
-        : StreamingAsrSessionBase(std::move(config), targetWindow, refineFn, lastRawAsrText) {}
+                                   std::wstring* lastRawAsrText,
+                                   bool isolatedConnection)
+        : StreamingAsrSessionBase(std::move(config), targetWindow, refineFn, lastRawAsrText),
+          isolatedSession_(isolatedConnection ? std::make_unique<volc_asr::VolcSession>() : nullptr),
+          session_(isolatedSession_ ? *isolatedSession_ : s_volcSession) {}
 
     ~VolcengineStreamingSessionImpl() override {
         Abort();
+        if (isolatedSession_) volc_asr::ClosePersistentConnection(session_);
     }
 
     bool Start(std::wstring& error) override {
@@ -157,18 +161,18 @@ public:
     void Abort() override {
         abort_.store(true);
         streaming_.store(false);
-        s_volcSession.forceAbort = true;
+        session_.forceAbort = true;
         // Immediately close activeReq to unblock WinHttpSendRequest in OpenSessionImpl.
         // This eliminates the 3-second UI freeze that would otherwise occur while
         // the watchdog timer waits for kHardTimeoutMs before closing hReq.
         // NOTE: cross-thread close of a synchronous WinHTTP handle is a pragmatic,
         // empirically effective cancellation idiom, NOT a documented guarantee
         // for synchronous handles. Long term: async WinHTTP.
-        HINTERNET req = s_volcSession.activeReq.exchange(nullptr);
+        HINTERNET req = session_.activeReq.exchange(nullptr);
         if (req) WinHttpCloseHandle(req);
         // Atomically take and close the WebSocket handle to unblock any
         // pending WinHTTP operations in the worker / drain threads.
-        HINTERNET ws = AtomicTakeWebSocket();
+        HINTERNET ws = AtomicTakeSessionWebSocket(session_);
         if (ws) WinHttpCloseHandle(ws);
         // The replay session has independent handle slots and must be cancelled too:
         // forceAbort 让三个等待点尽早退出，句柄关闭沿用同一务实语义。
@@ -488,11 +492,11 @@ private:
         DWORD openHardTimeoutMs = VolcOpenHardTimeoutForAttempt(0);
         VolcDebugLog("Volc thread: OpenSession attempt 1 starting (hardTimeout=%ums, streaming=%d, pending=%zu)",
                      openHardTimeoutMs, streaming_.load() ? 1 : 0, pendingAudio_.Size());
-        bool sessionOpened = volc_asr::OpenSession(s_volcSession, vcfg, openHardTimeoutMs);
+        bool sessionOpened = volc_asr::OpenSession(session_, vcfg, openHardTimeoutMs);
         int openAttempts = 0;
         const int retryDelays[] = {500, 1000, 2000, 3000};
-        while (!sessionOpened && !s_volcSession.forceAbort.load()) {
-            if (!s_volcSession.lastError.empty()) break;
+        while (!sessionOpened && !session_.forceAbort.load()) {
+            if (!session_.lastError.empty()) break;
             if (!streaming_.load() && openAttempts >= 3) break;
             const int delayMs = retryDelays[(std::min)(openAttempts, 3)];
             const int nextAttempt = openAttempts + 2;
@@ -501,25 +505,25 @@ private:
             VolcDebugLog("Volc thread: attempt %d failed, retrying in %dms (nextAttempt=%d hardTimeout=%ums, streaming=%d, pending=%zu)",
                          openAttempts + 1, delayMs, nextAttempt, openHardTimeoutMs,
                          streaming_.load() ? 1 : 0, pendingAudio_.Size());
-            if (!WaitForReconnectDelay(static_cast<DWORD>(delayMs), s_volcSession)) break;
-            volc_asr::RebuildConnection(s_volcSession);
+            if (!WaitForReconnectDelay(static_cast<DWORD>(delayMs), session_)) break;
+            volc_asr::RebuildConnection(session_);
             openingAttempt_.store(nextAttempt);
             VolcDebugLog("Volc thread: OpenSession attempt %d starting (hardTimeout=%ums, streaming=%d, pending=%zu)",
                          nextAttempt, openHardTimeoutMs, streaming_.load() ? 1 : 0, pendingAudio_.Size());
-            sessionOpened = volc_asr::OpenSession(s_volcSession, vcfg, openHardTimeoutMs);
+            sessionOpened = volc_asr::OpenSession(session_, vcfg, openHardTimeoutMs);
             openAttempts++;
         }
         openingSession_.store(false);
         openingAttempt_.store(0);
         if (!sessionOpened) {
-            s_volcSession.connected = false;
+            session_.connected = false;
             std::wstring errMsg = L"VolcEngine connect failed";
-            if (!s_volcSession.lastError.empty()) {
-                errMsg = s_volcSession.lastError;
+            if (!session_.lastError.empty()) {
+                errMsg = session_.lastError;
             }
             VolcDebugLog("Volc thread: OpenSession failed after %d attempts (forceAbort=%d, streaming=%d, pending=%zu, error_wlen=%zu)",
                          openAttempts + 1,
-                         s_volcSession.forceAbort.load() ? 1 : 0,
+                         session_.forceAbort.load() ? 1 : 0,
                          streaming_.load() ? 1 : 0,
                          pendingAudio_.Size(),
                          errMsg.size());
@@ -538,8 +542,8 @@ private:
         }
         VolcDebugLog("Volc thread: OpenSession ready (attempts=%d, stopped=%d, pending=%zu)",
                      openAttempts + 1, streaming_.load() ? 0 : 1, pendingAudio_.Size());
-        s_volcSession.connected = true;
-        volc_asr::g_volcKeepAlive = true;
+        session_.connected = true;
+        if (!isolatedSession_) volc_asr::g_volcKeepAlive = true;
 
         bool asyncMode = (vcfg.mode == L"bigmodel_async");
         bool nostreamMode = (vcfg.mode == L"bigmodel_nostream");
@@ -566,9 +570,9 @@ private:
                 appendReplay(c);
             }
             std::wstring partial =
-                volc_asr::SendAudio(s_volcSession, c, false, asyncMode, nostreamMode);
-            if (recordReplay && !c.empty() && s_volcSession.hWebSocket &&
-                s_volcSession.connected.load() && !s_volcSession.forceAbort.load()) {
+                volc_asr::SendAudio(session_, c, false, asyncMode, nostreamMode);
+            if (recordReplay && !c.empty() && session_.hWebSocket &&
+                session_.connected.load() && !session_.forceAbort.load()) {
                 audio_diagnostics::AppendStageInput(
                     config_.asrAttemptId, PrimaryStage(),
                     c.data(), c.size());
@@ -580,7 +584,7 @@ private:
             VolcDebugLog("Volc thread: connection lost while recording, buffering until stop");
             NotifyStatus(L"Buffering... Volcano Engine");
             size_t bufferedBytes = 0;
-            while (streaming_.load() && !s_volcSession.forceAbort.load()) {
+            while (streaming_.load() && !session_.forceAbort.load()) {
                 std::vector<BYTE> buffered;
                 pendingAudio_.SwapTo(buffered);
                 bufferedBytes += buffered.size();
@@ -601,8 +605,8 @@ private:
         if (asyncMode || nostreamMode) {
             drainThread = std::thread([&]() {
                 VolcDebugLog("drainThread: started (async=%d nostream=%d)", asyncMode ? 1 : 0, nostreamMode ? 1 : 0);
-                while (!asyncDrainDone && s_volcSession.hWebSocket && !s_volcSession.forceAbort.load() && s_volcSession.connected) {
-                    volc_asr::VolcResult vr = volc_asr::ReceiveResult(s_volcSession.hWebSocket, 200, &s_volcSession);
+                while (!asyncDrainDone && session_.hWebSocket && !session_.forceAbort.load() && session_.connected) {
+                    volc_asr::VolcResult vr = volc_asr::ReceiveResult(session_.hWebSocket, 200, &session_);
                     if (!vr.text.empty()) {
                         bool changed = false;
                         {
@@ -618,11 +622,11 @@ private:
                     }
                 }
                 VolcDebugLog("drainThread: main loop exited, doing final drain...");
-                if (s_volcSession.hWebSocket && !s_volcSession.forceAbort.load()) {
+                if (session_.hWebSocket && !session_.forceAbort.load()) {
                     ULONGLONG drainStart = GetTickCount64();
-                    while (s_volcSession.hWebSocket && !s_volcSession.forceAbort.load()
+                    while (session_.hWebSocket && !session_.forceAbort.load()
                            && (GetTickCount64() - drainStart < 5000)) {
-                        volc_asr::VolcResult vr = volc_asr::ReceiveResult(s_volcSession.hWebSocket, 1000, &s_volcSession);
+                        volc_asr::VolcResult vr = volc_asr::ReceiveResult(session_.hWebSocket, 1000, &session_);
                         if (!vr.text.empty()) {
                             {
                                 std::lock_guard<std::mutex> lock(asyncMutex);
@@ -632,12 +636,12 @@ private:
                                          (unsigned)vr.text.size(), GetTickCount64() - drainStart);
                             break;
                         }
-                        if (!s_volcSession.connected) break;
+                        if (!session_.connected) break;
                     }
                 }
-                while (s_volcSession.hWebSocket && !s_volcSession.forceAbort.load()
-                       && s_volcSession.connected.load()) {
-                    std::wstring partial = volc_asr::DrainReceiveBuffer(s_volcSession.hWebSocket, &s_volcSession);
+                while (session_.hWebSocket && !session_.forceAbort.load()
+                       && session_.connected.load()) {
+                    std::wstring partial = volc_asr::DrainReceiveBuffer(session_.hWebSocket, &session_);
                     if (!partial.empty()) {
                         std::lock_guard<std::mutex> lock(asyncMutex);
                         asyncPartial = partial;
@@ -652,7 +656,7 @@ private:
 
         // Send loop
         while (true) {
-            if (s_volcSession.forceAbort.load()) break;
+            if (session_.forceAbort.load()) break;
             bool hasData = pendingAudio_.DrainTo(chunk, kVolcRetryChunkBytes);
             bool isStreaming = streaming_.load();
 
@@ -660,7 +664,7 @@ private:
                 std::wstring partial = sendChunk(chunk, true);
                 chunk.clear();
                 lastSendTick = GetTickCount64();
-                if (!s_volcSession.hWebSocket || !s_volcSession.connected.load()) {
+                if (!session_.hWebSocket || !session_.connected.load()) {
                     if (streaming_.load()) bufferUntilStop();
                     break;
                 }
@@ -674,7 +678,7 @@ private:
                 break;
             } else {
                 DWORD idleMs = static_cast<DWORD>(GetTickCount64() - lastSendTick);
-                if (idleMs >= kKeepaliveMs && s_volcSession.connected && s_volcSession.hWebSocket) {
+                if (idleMs >= kKeepaliveMs && session_.connected && session_.hWebSocket) {
                     std::vector<BYTE> keepalive(kVolcRetryChunkBytes, 0);
                     sendChunk(keepalive, false);
                     lastSendTick = GetTickCount64();
@@ -684,16 +688,16 @@ private:
             }
         }
 
-        if (s_volcSession.forceAbort.load()) {
+        if (session_.forceAbort.load()) {
             VolcDebugLog("Volc thread: forceAbort detected, skipping drain");
         }
 
-        if (!s_volcSession.forceAbort.load() && !chunk.empty()) {
+        if (!session_.forceAbort.load() && !chunk.empty()) {
             std::wstring partial = sendChunk(chunk, true);
             if (!asyncMode && !partial.empty()) lastPartial = partial;
         }
 
-        if (!s_volcSession.forceAbort.load()) {
+        if (!session_.forceAbort.load()) {
             std::vector<BYTE> remaining;
             pendingAudio_.SwapTo(remaining);
             if (!remaining.empty()) {
@@ -711,7 +715,7 @@ private:
             vadDetectedSpeech = g_streamingVadTrimmer->DetectedSpeech();
         }
         LeaveCriticalSection(&g_streamingSessionCs);
-        int chunksSent = s_volcSession.sequence - 2;
+        int chunksSent = session_.sequence - 2;
         VolcDebugLog("Volc thread: send loop ended, chunks_sent=%d, vad_voice=%d",
                      chunksSent, vadDetectedSpeech ? 1 : 0);
 
@@ -719,25 +723,25 @@ private:
         if (vadTrimActive && !vadDetectedSpeech) {
             VolcDebugLog("Volc thread: no speech detected, forcing drainThread exit...");
             asyncDrainDone = true;
-            s_volcSession.forceAbort = true;
+            session_.forceAbort = true;
             {
-                HINTERNET ws = AtomicTakeWebSocket();
+                HINTERNET ws = AtomicTakeSessionWebSocket(session_);
                 if (ws) WinHttpCloseHandle(ws);
             }
             if (drainThread.joinable()) drainThread.join();
-            if (volc_asr::g_volcKeepAlive) {
-                s_volcSession.lastUsedTick = GetTickCount64();
+            if (!isolatedSession_ && volc_asr::g_volcKeepAlive) {
+                session_.lastUsedTick = GetTickCount64();
             } else {
-                if (s_volcSession.hConnect) {
-                    WinHttpCloseHandle(s_volcSession.hConnect);
-                    s_volcSession.hConnect = nullptr;
+                if (session_.hConnect) {
+                    WinHttpCloseHandle(session_.hConnect);
+                    session_.hConnect = nullptr;
                 }
-                if (s_volcSession.hSession) {
-                    WinHttpCloseHandle(s_volcSession.hSession);
-                    s_volcSession.hSession = nullptr;
+                if (session_.hSession) {
+                    WinHttpCloseHandle(session_.hSession);
+                    session_.hSession = nullptr;
                 }
             }
-            s_volcSession.connected = false;
+            session_.connected = false;
             if (!abort_.load()) {
                 audio_diagnostics::StageTerminal terminal;
                 terminal.terminal = "local_vad_no_speech";
@@ -751,9 +755,9 @@ private:
         }
 
         // Send last packet
-        if (!s_volcSession.forceAbort.load()) {
+        if (!session_.forceAbort.load()) {
             std::vector<BYTE> empty;
-            std::wstring lastResult = volc_asr::SendAudio(s_volcSession, empty, true, asyncMode, nostreamMode);
+            std::wstring lastResult = volc_asr::SendAudio(session_, empty, true, asyncMode, nostreamMode);
             if (!lastResult.empty()) lastPartial = lastResult;
         }
 
@@ -761,11 +765,11 @@ private:
         bool originalServerClosed = false;
         if (asyncMode || nostreamMode) {
             asyncDrainDone = true;
-            if (!drainFinalDone && !s_volcSession.forceAbort.load()) {
+            if (!drainFinalDone && !session_.forceAbort.load()) {
                 VolcDebugLog("Volc thread: waiting for drainThread final drain...");
                 ULONGLONG waitStart = GetTickCount64();
                 while (!drainFinalDone
-                       && !s_volcSession.forceAbort.load()
+                       && !session_.forceAbort.load()
                        && (GetTickCount64() - waitStart < 5000)) {
                     Sleep(100);
                 }
@@ -774,26 +778,26 @@ private:
                              [&]() { std::lock_guard<std::mutex> lock(asyncMutex); return asyncPartial.empty(); }() ? "" : " NOT",
                              GetTickCount64() - waitStart);
             }
-            originalServerClosed = !s_volcSession.connected;
-            s_volcSession.forceAbort = !originalServerClosed;
+            originalServerClosed = !session_.connected;
+            session_.forceAbort = !originalServerClosed;
             {
-                HINTERNET ws = AtomicTakeWebSocket();
+                HINTERNET ws = AtomicTakeSessionWebSocket(session_);
                 if (ws) WinHttpCloseHandle(ws);
             }
             if (drainThread.joinable()) drainThread.join();
-            if (volc_asr::g_volcKeepAlive) {
-                s_volcSession.lastUsedTick = GetTickCount64();
+            if (!isolatedSession_ && volc_asr::g_volcKeepAlive) {
+                session_.lastUsedTick = GetTickCount64();
             } else {
-                if (s_volcSession.hConnect) {
-                    WinHttpCloseHandle(s_volcSession.hConnect);
-                    s_volcSession.hConnect = nullptr;
+                if (session_.hConnect) {
+                    WinHttpCloseHandle(session_.hConnect);
+                    session_.hConnect = nullptr;
                 }
-                if (s_volcSession.hSession) {
-                    WinHttpCloseHandle(s_volcSession.hSession);
-                    s_volcSession.hSession = nullptr;
+                if (session_.hSession) {
+                    WinHttpCloseHandle(session_.hSession);
+                    session_.hSession = nullptr;
                 }
             }
-            s_volcSession.connected = false;
+            session_.connected = false;
         }
 
         // Get final text
@@ -802,7 +806,7 @@ private:
             finalText = asyncPartial;
             if (finalText.empty()) finalText = lastPartial;
         } else {
-            finalText = volc_asr::CloseSession(s_volcSession);
+            finalText = volc_asr::CloseSession(session_);
             if (finalText.empty()) finalText = lastPartial;
         }
 
@@ -813,7 +817,7 @@ private:
         } else if (originalServerClosed) {
             primaryTerminal.terminal = "peer_close_empty";
             primaryTerminal.reason = "no_speech";
-        } else if (s_volcSession.forceAbort.load()) {
+        } else if (session_.forceAbort.load()) {
             primaryTerminal.terminal = "transport_error";
             primaryTerminal.reason = "network";
         } else {
@@ -840,7 +844,7 @@ private:
                                         shortClosedWithoutText)) {
             retryAttempted = true;
             VolcDebugLog("Volc retry: final text empty, replay available (bytes=%zu, forceAbort=%d)",
-                         replayBuffer.Size(), s_volcSession.forceAbort.load() ? 1 : 0);
+                         replayBuffer.Size(), session_.forceAbort.load() ? 1 : 0);
             NotifyStatus(L"Retrying... Volcano Engine");
             DWORD retryTimeout = VolcFinalizeWaitMs(config_, recordingMs_.load(), replayBuffer.Size());
             VolcRetryResult retryResult = RetryRecognitionOnce(vcfg, replayBuffer.Data(), retryTimeout);
@@ -861,18 +865,23 @@ private:
         }
 
         if (finalText.empty()) finalText = retryAttempted ? L"ASR failed: VolcEngine timeout" : L"No speech detected";
-        if (s_volcSession.forceAbort.load() && finalText == L"No speech detected" && !retryClosedWithoutText) {
+        if (session_.forceAbort.load() && finalText == L"No speech detected" && !retryClosedWithoutText) {
             finalText = L"ASR failed: VolcEngine timeout";
         }
 
         VolcDebugLog("=== TOTAL session: %llums ===", GetTickCount64() - tTotal0);
-        g_cloudApiMs = static_cast<double>(GetTickCount64() - tTotal0) - recordingMs_.load();
+        if (!isolatedSession_) {
+            g_cloudApiMs = static_cast<double>(GetTickCount64() - tTotal0) - recordingMs_.load();
+        }
         if (!abort_.load()) {
             DispatchFinal(finalText);
         }
         markStopped();
     }
 
+    // A background retry can finish after a new live session has started.
+    std::unique_ptr<volc_asr::VolcSession> isolatedSession_;
+    volc_asr::VolcSession& session_;
     PendingPcmBuffer pendingAudio_;
     std::atomic<bool> streaming_{false};
     std::atomic<bool> abort_{false};
@@ -885,7 +894,7 @@ private:
     unsigned nextRetryStageIndex_ = 1;
 
     // Stable replay-session storage lets Abort() access forceAbort and handles
-    // forceAbort 与句柄；跨线程关闭沿用与 s_volcSession 相同的务实取消语义。
+    // forceAbort 与句柄；跨线程关闭沿用与 session_ 相同的务实取消语义。
     volc_asr::VolcSession retrySess_;
 
     // 原子"取走并关闭"重放 WebSocket 句柄，防止 Abort() 与 worker 双重关闭。
@@ -900,9 +909,10 @@ public:
     VolcengineStreamingSession(Config config,
                                HWND targetWindow,
                                AsrLlmRefineFn refineFn,
-                               std::wstring* lastRawAsrText)
+                               std::wstring* lastRawAsrText,
+                               bool isolatedConnection)
         : impl_(std::make_shared<VolcengineStreamingSessionImpl>(
-              std::move(config), targetWindow, refineFn, lastRawAsrText)) {}
+              std::move(config), targetWindow, refineFn, lastRawAsrText, isolatedConnection)) {}
 
     ~VolcengineStreamingSession() override {
         if (impl_) {
@@ -931,8 +941,10 @@ std::unique_ptr<IStreamingAsrSession> CreateVolcengineStreamingSession(
     const Config& config,
     HWND targetWindow,
     AsrLlmRefineFn refineFn,
-    std::wstring* lastRawAsrText) {
-    return std::make_unique<VolcengineStreamingSession>(config, targetWindow, refineFn, lastRawAsrText);
+    std::wstring* lastRawAsrText,
+    bool isolatedConnection) {
+    return std::make_unique<VolcengineStreamingSession>(
+        config, targetWindow, refineFn, lastRawAsrText, isolatedConnection);
 }
 
 size_t VolcengineRecognitionHistorySize() {

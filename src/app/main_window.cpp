@@ -50,11 +50,13 @@ static bool s_wtsRegistered = false;
 static bool s_sessionLocked = false;
 static bool s_sessionDisconnected = false;
 static std::wstring s_lastCopyableTranscript;
+static uint64_t s_lastDeliveryAttemptId = 0;
+static bool s_lastDeliveryCanRecover = false;
 
 // Chromium DOM focus and editability are not equivalent: an unanswered or
 // unrecognized target is not proof of a non-editable control. Recheck through
 // the companion for passwords and explicit lost text focus, then repost.
-// Non-browser/custom controls never use UIA for delivery decisions.
+// Manual retry also verifies native focus because delivery may occur much later.
 template<typename Message>
 bool DeferDeliveryTargetProbe(std::unique_ptr<Message>& result,
                               UINT messageId,
@@ -63,29 +65,47 @@ bool DeferDeliveryTargetProbe(std::unique_ptr<Message>& result,
     // Password evidence belongs to the CURRENT foreground target. The stop
     // anchor remains independent and continues to guard window switches. If the
     // foreground changes during an asynchronous probe, discard that answer and
-    // probe the new target instead of applying it to the wrong window.
-    const HWND probeRoot = selection_context::TopLevelWindow(GetForegroundWindow());
+    // fall back once for a retry instead of repeatedly delaying its result.
+    const auto anchor = result->manualRetry
+        ? input_context::CaptureSensitiveFocusAnchor()
+        : input_context::SensitiveFocusAnchor{GetForegroundWindow()};
+    const HWND probeRoot = selection_context::TopLevelWindow(anchor.foreground);
+    const HWND probeFocus = anchor.focus;
     if (input_context::CanReuseDeliveryProbeAnswer(result->deliveryProbeAnswer,
-                                                   result->deliveryProbeRootWindow, probeRoot)) {
+                                                   result->deliveryProbeRootWindow, probeRoot) &&
+        result->deliveryProbeFocusWindow == probeFocus) {
         return false;
     }
     if (result->deliveryProbeAnswer != kDeliveryProbeNotRun) {
         result->deliveryProbeAnswer = kDeliveryProbeNotRun;
         result->deliveryProbeRootWindow = nullptr;
+        result->deliveryProbeFocusWindow = nullptr;
+        if (result->manualRetry) return false;
     }
-    if (browser_target::IdentifyWindow(probeRoot).kind != browser_target::Kind::Chromium) {
-        return false;
-    }
+    const bool chromium = browser_target::IdentifyWindow(probeRoot).kind == browser_target::Kind::Chromium;
+    if (!chromium && !(result->manualRetry && probeRoot == result->stopRootWindow && probeFocus)) return false;
     result->deliveryProbeRootWindow = probeRoot;
+    result->deliveryProbeFocusWindow = probeFocus;
     const HWND targetWindow = g_mainWindow;
     if (!targetWindow) return false;
 
     Message* msg = result.release();
     try {
-        std::jthread([msg, targetWindow, messageId, wParam, probeRoot]() {
-            const browser_bridge::QueryResult answer = browser_bridge::Bridge::Instance().Query(
-                probeRoot, browser_bridge::Need::Probe, 0, input_context::kBrowserProbeDeadlineMs);
-            msg->deliveryProbeAnswer = input_context::DeliveryProbeAnswerFromBrowser(answer);
+        const auto nativeProbe = chromium ? nullptr : input_context::BeginSensitiveFocusProbe(anchor);
+        std::jthread([msg, targetWindow, messageId, wParam, probeRoot, nativeProbe]() {
+            if (nativeProbe) {
+                const auto deadline = GetTickCount64() + 200;
+                while (input_context::SensitiveFocusAnswer(nativeProbe) ==
+                           input_context::kSensitiveProbeUnknownNotStarted &&
+                       GetTickCount64() < deadline) {
+                    Sleep(10);
+                }
+                msg->deliveryProbeAnswer = input_context::SensitiveFocusAnswer(nativeProbe);
+            } else {
+                const auto answer = browser_bridge::Bridge::Instance().Query(
+                    probeRoot, browser_bridge::Need::Probe, 0, input_context::kBrowserProbeDeadlineMs);
+                msg->deliveryProbeAnswer = input_context::DeliveryProbeAnswerFromBrowser(answer);
+            }
             asr_runtime_log::Write(
                 "event=delivery_target_probe attempt=%llu answer=%s",
                 static_cast<unsigned long long>(msg->attemptId),
@@ -129,6 +149,9 @@ static bool DeliverFinalTextToTarget(const std::wstring& text,
                                      DWORD stopRootProcessId,
                                      uint64_t attemptId,
                                      int deliveryProbeAnswer,
+                                     bool manualRetry,
+                                     HWND retryStopFocus,
+                                     HWND deliveryProbeFocus,
                                      double* outPasteMs) {
     const bool confirmedSensitiveAtStart =
         (input_context::SensitiveFocusAnswer(resultConfig.asrSensitiveProbe) ==
@@ -143,19 +166,28 @@ static bool DeliverFinalTextToTarget(const std::wstring& text,
     injection.confirmedSensitiveAtStart = confirmedSensitiveAtStart;
     injection.llmApplied = llmApplied;
     injection.capturePreSelection = !hasSelectionRewrite && resultConfig.asrUndoEnabled;
-    injection.reflectionDelayMs =
-        (!hasSelectionRewrite && resultConfig.asrLearningEnabled)
-            ? static_cast<DWORD>((std::max)(0, resultConfig.asrLearningReflectDelayMs))
-            : 0;
     injection.stopRootWindow = stopRootWindow;
     injection.stopRootProcessId = stopRootProcessId;
     injection.copyToClipboardOnFailure = resultConfig.copyToClipboardOnFailure;
+    injection.attemptId = attemptId;
     injection.fallbackOnWindowSwitch = resultConfig.clipboardFallbackOnWindowSwitch;
-    const auto deliveryAction = input_context::DeliveryTargetActionFromProbe(deliveryProbeAnswer);
+    // A browser renderer or a custom editor can share one HWND across fields.
+    const bool focusIdentifiesNativeEdit = manualRetry &&
+        selection_context::IsNativeEditWindow(deliveryProbeFocus) &&
+        !selection_context::IsBrowserTarget(stopRootWindow);
+    const auto deliveryAction = manualRetry
+        ? input_context::ManualRetryDeliveryAction(
+              deliveryProbeAnswer, retryStopFocus && retryStopFocus == deliveryProbeFocus,
+              focusIdentifiesNativeEdit)
+        : input_context::DeliveryTargetActionFromProbe(deliveryProbeAnswer);
+    if (manualRetry && deliveryAction == input_context::DeliveryTargetAction::Deliver) {
+        injection.verifiedDeliveryFocus = deliveryProbeFocus;
+    }
     injection.confirmedSensitiveAtDelivery =
         deliveryAction == input_context::DeliveryTargetAction::RejectSensitive;
-    injection.confirmedNoTextFocusAtDelivery =
-        deliveryAction == input_context::DeliveryTargetAction::CopyToClipboard;
+    const bool requiresRecovery = deliveryAction == input_context::DeliveryTargetAction::CopyToClipboard;
+    injection.confirmedNoTextFocusAtDelivery = !manualRetry && requiresRecovery;
+    injection.retryTargetUnverified = manualRetry && requiresRecovery;
 
     HiResTimer tPaste;
     const InjectionOutcome outcome = hasSelectionRewrite
@@ -165,15 +197,31 @@ static bool DeliverFinalTextToTarget(const std::wstring& text,
         *outPasteMs = tPaste.ElapsedMs();
     }
 
-    (void)CacheTranscriptForRecovery(text, resultConfig, deliveryProbeAnswer,
-                                     outcome.skippedDueToPassword);
+    s_lastDeliveryAttemptId = attemptId;
+    s_lastDeliveryCanRecover = CacheTranscriptForRecovery(
+        text, resultConfig, deliveryProbeAnswer, outcome.skippedDueToPassword);
+
+    if (outcome.clipboardReadPending) {
+        asr_runtime_log::Write("event=text_delivery attempt=%llu status=clipboard_read_pending",
+                               static_cast<unsigned long long>(attemptId));
+        if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 200, nullptr);
+        return false;
+    }
 
     if (outcome.delivered) {
-        if (g_hudWindow) {
-            SetTimer(g_hudWindow, kHudHideTimer, 200, nullptr);
+        if (!hasSelectionRewrite) {
+            learning_intake::BeginObservation(g_mainWindow, outcome.injectionSequence, g_config);
         }
+        const bool warnUnverified = g_config.restoreClipboardAfterPaste && outcome.inputUnverified &&
+            s_lastDeliveryCanRecover && deliveryProbeAnswer != input_context::kSensitiveProbeSafe &&
+            input_context::SensitiveFocusAnswer(resultConfig.asrSensitiveProbe) !=
+                input_context::kSensitiveProbeSafe;
+        if (warnUnverified) {
+            ShowHud(ui_strings::UiText().hudInputUnconfirmedUseTray);
+        }
+        if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, warnUnverified ? 2200 : 200, nullptr);
         asr_runtime_log::Write(
-            "event=text_delivery attempt=%llu llm=%d rewrite=%d status=delivered backup=%d pending=%d",
+            "event=text_delivery attempt=%llu llm=%d rewrite=%d status=submitted backup=%d pending=%d",
             static_cast<unsigned long long>(attemptId),
             llmApplied ? 1 : 0,
             hasSelectionRewrite ? 1 : 0,
@@ -216,10 +264,20 @@ static bool DeliverFinalTextToTarget(const std::wstring& text,
             hudMessage = uiText.hudCopiedNoTarget;
             break;
         case InjectionFailureReason::NonEditableShellSurface:
+        case InjectionFailureReason::NoTextFocus:
             hudMessage = uiText.hudCopiedNoTextBox;
             break;
         case InjectionFailureReason::DisabledOrReadOnlyControl:
             hudMessage = uiText.hudCopiedReadOnly;
+            break;
+        case InjectionFailureReason::UnsupportedScrcpyPasteShortcut:
+            hudMessage = uiText.hudCopiedScrcpyShortcutUnsupported;
+            break;
+        case InjectionFailureReason::RetryTargetUnverified:
+            hudMessage = uiText.hudCopiedRetryTargetUnverified;
+            break;
+        case InjectionFailureReason::ScrcpyLegacyPaste:
+            hudMessage = uiText.hudCopiedScrcpyLegacyPaste;
             break;
         case InjectionFailureReason::SelectionRewriteSkipped:
             hudMessage = uiText.hudCopiedRewriteSkipped;
@@ -246,15 +304,28 @@ static bool DeliverFinalTextToTarget(const std::wstring& text,
             hudMessage = uiText.hudSkippedNoTarget;
             break;
         case InjectionFailureReason::NonEditableShellSurface:
+        case InjectionFailureReason::NoTextFocus:
             hudMessage = uiText.hudSkippedNoTextBox;
             break;
         case InjectionFailureReason::DisabledOrReadOnlyControl:
             hudMessage = uiText.hudSkippedReadOnly;
             break;
+        case InjectionFailureReason::UnsupportedScrcpyPasteShortcut:
+            hudMessage = uiText.hudScrcpyShortcutUnsupported;
+            break;
+        case InjectionFailureReason::RetryTargetUnverified:
+            hudMessage = uiText.hudRetryTargetUnverified;
+            break;
+        case InjectionFailureReason::ScrcpyLegacyPaste:
+            hudMessage = uiText.hudScrcpyLegacyPaste;
+            break;
         default:
             hudMessage = uiText.hudTextInputFailed;
             break;
         }
+    }
+    if (s_lastDeliveryCanRecover && !outcome.copiedToClipboard && !outcome.clipboardCopyPending) {
+        hudMessage = ui_strings::Format(uiText.hudUseTrayTranscript, hudMessage);
     }
     ShowHud(hudMessage);
     if (g_hudWindow) {
@@ -414,6 +485,9 @@ void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING, ID_TRAY_RELOAD, uiText.trayReloadEngine);
     AppendMenuW(menu, MF_STRING | (s_lastCopyableTranscript.empty() ? MF_GRAYED : 0),
                 ID_TRAY_COPY_LAST_TRANSCRIPT, uiText.trayCopyLastTranscript);
+    if (LastAsrRetryRemainingMs()) {
+        AppendMenuW(menu, MF_STRING, ID_TRAY_RETRY_LAST_ASR, uiText.trayRetryLastAsr);
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g_config.enableDebugMode ? MF_CHECKED : 0),
                 ID_TRAY_DEBUG_MODE, uiText.trayDebugMode);
@@ -458,10 +532,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (wParam == WTS_SESSION_LOCK || wParam == WTS_SESSION_LOGOFF) {
             s_sessionLocked = true;
             s_lastCopyableTranscript.clear();
+            ClearLastAsrRetry();
+            learning_intake::EndObservation(hwnd);
+            injection_ledger::Invalidate();
             OnSessionLock();
         } else if (wParam == WTS_REMOTE_DISCONNECT || wParam == WTS_CONSOLE_DISCONNECT) {
             s_sessionDisconnected = true;
             s_lastCopyableTranscript.clear();
+            ClearLastAsrRetry();
+            learning_intake::EndObservation(hwnd);
+            injection_ledger::Invalidate();
             OnSessionLock();
         } else if (wParam == WTS_REMOTE_CONNECT || wParam == WTS_CONSOLE_CONNECT) {
             // Reconnection alone does not unlock a locked session.
@@ -470,6 +550,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             s_sessionLocked = false;
         }
         return 0;
+    case WM_RENDERFORMAT:
+        platform::OnClipboardRenderFormat(static_cast<UINT>(wParam));
+        return 0;
     case kClipboardDiagnosticMessage:
         if (wParam == kClipboardRestoreFailed) {
             asr_runtime_log::WriteIf(true, "event=clipboard_restore_retry failures=%llu",
@@ -477,6 +560,18 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         } else if (wParam == kClipboardPasteStillPending) {
             asr_runtime_log::WriteIf(true, "event=clipboard_paste_pending elapsed_ms=%llu",
                                     static_cast<unsigned long long>(lParam));
+        } else if (wParam == kClipboardShortcutRead || wParam == kClipboardShortcutUnread) {
+            const bool read = wParam == kClipboardShortcutRead;
+            asr_runtime_log::Write("event=text_delivery attempt=%llu status=%s",
+                                  static_cast<unsigned long long>(lParam),
+                                  read ? "clipboard_read" : "clipboard_unread");
+            if (!read && static_cast<uint64_t>(lParam) == s_lastDeliveryAttemptId &&
+                !s_sessionLocked && !s_sessionDisconnected && !g_recording && !g_hudIsRefining) {
+                const auto& uiText = ui_strings::UiText();
+                ShowHud(s_lastDeliveryCanRecover ? uiText.hudInputUnconfirmedUseTray
+                                                 : uiText.hudTextInputFailed);
+                if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 2500, nullptr);
+            }
         } else if (wParam == kClipboardFallbackCopied || wParam == kClipboardFallbackCancelled) {
             asr_runtime_log::Write("event=clipboard_fallback status=%s",
                                   wParam == kClipboardFallbackCopied ? "copied" : "clipboard_changed");
@@ -488,14 +583,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             }
         }
         return 0;
-    case kInjectionReflectionMessage: {
-        std::unique_ptr<InjectionReflection> reflection(
-            reinterpret_cast<InjectionReflection*>(lParam));
-        if (reflection) {
-            learning_intake::HandleReflection(*reflection, g_config);
+    case kInjectionReflectionMessage:
+        learning_intake::HandleReflection(hwnd, g_config);
+        return 0;
+    case kLearningEditMessage:
+        learning_intake::OnEdit(hwnd, wParam != 0, g_config);
+        return 0;
+    case kMicrophoneTestMessage:
+        if (wParam == 0) {
+            CancelMicrophoneTest();
+        } else if (!s_sessionLocked && !s_sessionDisconnected) {
+            ToggleMicrophoneTest();
         }
         return 0;
-    }
     case kTrayMessage:        if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
             ShowTrayMenu(hwnd);
         } else if (LOWORD(lParam) == WM_LBUTTONDBLCLK) {
@@ -503,6 +603,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         return 0;
     case kReloadMessage:
+        CancelMicrophoneTest();
+        if (!g_config.asrLearningEnabled || g_config.asrLearningReflectDelayMs <= 0) {
+            learning_intake::EndObservation(hwnd);
+        }
         g_enableDebugMode = g_config.enableDebugMode;
         asr_runtime_log::ApplyRuntimeLogConfig(g_config);
         g_asrEngine.Reload();
@@ -539,6 +643,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case kHotkeyRecordingMessage:
         if ((s_sessionLocked || s_sessionDisconnected) &&
             (wParam == kHotkeyCaptureBegin || wParam == kHotkeyRecordingStart)) return 0;
+        if (wParam == kHotkeyRecordingStart) {
+            learning_intake::EndObservation(hwnd);
+        }
+        if (HandleMicrophoneTestHotkey(wParam)) return 0;
         if (wParam == kHotkeyCaptureBegin) {
             BeginCaptureOnly();
         } else if (wParam == kHotkeyCaptureDiscard) {
@@ -618,7 +726,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         std::unique_ptr<AsrFinalMessage> result(reinterpret_cast<AsrFinalMessage*>(lParam));
         if (result && !ShouldAcceptFinalMessage(
                 result->attemptId, result->allowCancelledAttempt)) {
-            if (CacheTranscriptForRecovery(NormalizeAsrText(result->text), result->resultConfig,
+            if (!result->manualRetry && !s_sessionLocked && !s_sessionDisconnected &&
+                CacheTranscriptForRecovery(NormalizeAsrText(result->text), result->resultConfig,
                                            result->deliveryProbeAnswer)) {
                 asr_runtime_log::Write("event=transcript_recovery_stale attempt=%llu kind=asr",
                                        static_cast<unsigned long long>(result->attemptId));
@@ -644,10 +753,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             ShowHud(L"Refining...");
         } else {
             g_hudIsRefining = false;
-            ShowHud(text);
+            const UINT retryRemainingMs = isError ? LastAsrRetryRemainingMs() : 0;
+            ShowHud(retryRemainingMs
+                ? ui_strings::Format(ui_strings::UiText().hudAsrRetryAvailable, text)
+                : text);
+            if (retryRemainingMs) {
+                SetTimer(hwnd, kAsrRetryExpiryTimer, retryRemainingMs, nullptr);
+            }
             if (g_hudWindow) {
                 const bool isNoSpeech = (text == L"No speech detected");
-                UINT hideMs = isError ? 2200 : (isNoSpeech ? 1500 : 200);
+                UINT hideMs = retryRemainingMs ? 4200 : (isError ? 2200 : (isNoSpeech ? 1500 : 200));
                 SetTimer(g_hudWindow, kHudHideTimer, hideMs, nullptr);
             }
             if (!text.empty() && text != L"No speech detected" && !isError) {
@@ -664,6 +779,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     result ? result->stopRootProcessId : 0,
                     result ? result->attemptId : 0,
                     result ? result->deliveryProbeAnswer : kDeliveryProbeNotRun,
+                    result && result->manualRetry,
+                    result ? result->retryStopFocus : nullptr,
+                    result ? result->deliveryProbeFocusWindow : nullptr,
                     &pasteMs);
                 VolcDebugLog("DeliverFinalText: done (%.0fms, delivered=%d)",
                              pasteMs, delivered ? 1 : 0);
@@ -726,7 +844,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 result->text.rfind(L"LLM failed:", 0) == 0;
             const std::wstring& recoveryText =
                 isLlmError && !result->rawAsrText.empty() ? result->rawAsrText : result->text;
-            if (CacheTranscriptForRecovery(recoveryText, result->resultConfig,
+            if (!result->manualRetry && !s_sessionLocked && !s_sessionDisconnected &&
+                CacheTranscriptForRecovery(recoveryText, result->resultConfig,
                                            result->deliveryProbeAnswer)) {
                 asr_runtime_log::Write("event=transcript_recovery_stale attempt=%llu kind=llm",
                                        static_cast<unsigned long long>(result->attemptId));
@@ -758,6 +877,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 result ? result->stopRootProcessId : 0,
                 result ? result->attemptId : 0,
                 result ? result->deliveryProbeAnswer : kDeliveryProbeNotRun,
+                result && result->manualRetry,
+                result ? result->retryStopFocus : nullptr,
+                result ? result->deliveryProbeFocusWindow : nullptr,
                 &pasteMs);
 
             if (resultConfig.enableDebugMode && delivered) {
@@ -812,6 +934,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
     case WM_TIMER:
+        if (learning_intake::OnTimer(hwnd, wParam, g_config)) return 0;
+        if (wParam == kMicrophoneTestTimer) {
+            OnMicrophoneTestTimer();
+            return 0;
+        }
+        if (wParam == kAsrRetryExpiryTimer) {
+            if (const UINT remainingMs = LastAsrRetryRemainingMs()) {
+                SetTimer(hwnd, kAsrRetryExpiryTimer, remainingMs, nullptr);
+            } else {
+                KillTimer(hwnd, kAsrRetryExpiryTimer);
+            }
+            return 0;
+        }
         if (wParam == kCapsLockLongPressTimer) {
             KillTimer(hwnd, kCapsLockLongPressTimer);
             ActivateCapsLockLongPress();
@@ -932,6 +1067,21 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case ID_TRAY_RELOAD:
             PostMessageW(hwnd, kReloadMessage, 0, 0);
             return 0;
+        case ID_TRAY_RETRY_LAST_ASR:
+            if (s_sessionLocked || s_sessionDisconnected || g_recording || IsCapturePendingOnly()) return 0;
+            KillTimer(hwnd, kAsrRetryExpiryTimer);
+            if (RetryLastAsr()) {
+                ShowHud(ui_strings::UiText().hudAsrRetryRunning);
+            } else {
+                const auto& text = ui_strings::UiText();
+                ShowHud(LastAsrRetryRemainingMs() ? text.hudAsrRetryStartFailed
+                                                  : text.hudAsrRetryExpired);
+                if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 2200, nullptr);
+            }
+            if (const UINT remainingMs = LastAsrRetryRemainingMs()) {
+                SetTimer(hwnd, kAsrRetryExpiryTimer, remainingMs, nullptr);
+            }
+            return 0;
         case ID_TRAY_COPY_LAST_TRANSCRIPT:
             if (!s_lastCopyableTranscript.empty()) {
                 const auto& uiText = ui_strings::UiText();
@@ -974,6 +1124,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_DESTROY:
         if (s_wtsRegistered) WTSUnRegisterSessionNotification(hwnd);
         KillTimer(hwnd, kWtsRetryTimer);
+        KillTimer(hwnd, kAsrRetryExpiryTimer);
+        ClearLastAsrRetry();
+        learning_intake::EndObservation(hwnd);
+        CancelMicrophoneTest();
         KillTimer(hwnd, kRecordingWatchdogTimer);
         platform::CleanupClipboardOnExit();
         KillTimer(hwnd, kStreamingWatchdogTimer);

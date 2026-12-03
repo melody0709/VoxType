@@ -147,10 +147,14 @@ void RunStoreCases() {
 
     Expect(learning_store::Add(L"这里", L"浙里", 1000, policy), "first pair is stored");
     Expect(learning_store::Count(policy) == 1, "store holds one pair");
+    Expect(learning_store::WeightedWords(64, policy).empty(), "single hit is only a candidate");
 
     Expect(learning_store::Add(L"这里", L"浙里", 2000, policy), "repeat is reinforced");
     std::vector<learning_store::Entry> entries = learning_store::Load(policy);
     Expect(entries.size() == 1 && entries[0].hits == 2, "repeat increments hits");
+    const auto active = learning_store::WeightedWords(64, policy);
+    Expect(active.size() == 1 && active.front().first == L"浙里",
+           "the second hit activates the learned word");
     Expect(entries[0].weight == 4, "weight stays 4 below the repeat threshold");
 
     learning_store::Add(L"这里", L"浙里", 3000, policy);  // hits = 3
@@ -171,6 +175,9 @@ void RunStoreCases() {
 
     Expect(!learning_store::Add(std::wstring(60, L'x'), L"y", 6000, policy),
            "an over-long pair is refused");
+    Expect(learning_store::Remove(L"这里", L"浙里"), "removes the selected pair");
+    Expect(learning_store::Count(policy) == 1 && learning_store::WeightedWords(64, policy).empty(),
+           "removing an active pair leaves the other candidate and stops its use");
 
     learning_store::Clear();
     Expect(learning_store::Count(policy) == 0, "clear removes all pairs");

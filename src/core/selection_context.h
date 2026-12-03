@@ -57,6 +57,15 @@ inline HWND TopLevelWindow(HWND hwnd) {
     return root ? root : hwnd;
 }
 
+inline bool IsNativeEditClass(const wchar_t* name) {
+    return _wcsicmp(name, L"Edit") == 0 || _wcsnicmp(name, L"RichEdit", 8) == 0;
+}
+
+inline bool IsNativeEditWindow(HWND window) {
+    wchar_t name[64] = {};
+    return window && GetClassNameW(window, name, 64) && IsNativeEditClass(name);
+}
+
 inline bool HasNonWhitespace(const std::wstring& text) {
     return std::any_of(text.begin(), text.end(), [](wchar_t ch) {
         return !iswspace(ch);
@@ -204,7 +213,8 @@ struct ClipboardWriteResult {
 
 inline ClipboardWriteResult SetClipboardText(const std::wstring& text, HWND ownerWnd,
                                             DWORD expectedSequence,
-                                            bool excludeFromHistory = true) {
+                                            bool excludeFromHistory = true,
+                                            HGLOBAL* delayedText = nullptr) {
     ClipboardWriteResult result;
     if (!ownerWnd || !expectedSequence || text.empty() ||
         text.size() > SIZE_MAX / sizeof(wchar_t) - 1) return result;
@@ -253,7 +263,15 @@ inline ClipboardWriteResult SetClipboardText(const std::wstring& text, HWND owne
             ignore = nullptr;
             markerReady = true;
         }
-        if (markerReady && SetClipboardData(CF_UNICODETEXT, memory)) {
+        if (markerReady && delayedText) {
+            // A null handle advertises the format without publishing the text yet.
+            SetClipboardData(CF_UNICODETEXT, nullptr);
+            if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+                *delayedText = memory;
+                memory = nullptr;
+                result.written = true;
+            }
+        } else if (markerReady && SetClipboardData(CF_UNICODETEXT, memory)) {
             memory = nullptr;
             result.written = true;
         }
@@ -414,10 +432,7 @@ inline bool TryReadSelectionWithWin32(HWND focusWindow,
                                       std::string& error) {
     selectedText.clear();
     error = "WIN32_SELECTION_UNAVAILABLE";
-    wchar_t className[64] = {};
-    if (!focusWindow || !GetClassNameW(focusWindow, className, 64) ||
-        (_wcsicmp(className, L"Edit") != 0 &&
-         _wcsnicmp(className, L"RichEdit", 8) != 0)) return false;
+    if (!IsNativeEditWindow(focusWindow)) return false;
     if (GetWindowLongPtrW(focusWindow, GWL_STYLE) & ES_PASSWORD) {
         error = "PASSWORD_SELECTION";
         return false;
@@ -542,6 +557,7 @@ inline bool TryReadFocusedDocumentTextWithUiAutomation(HWND focusWindow,
     IUIAutomationElement* focused = nullptr;
     IUIAutomationTextPattern* textPattern = nullptr;
     IUIAutomationTextRange* documentRange = nullptr;
+    IUIAutomationValuePattern* valuePattern = nullptr;
     bool ok = false;
 
     do {
@@ -561,6 +577,12 @@ inline bool TryReadFocusedDocumentTextWithUiAutomation(HWND focusWindow,
         const HRESULT passwordResult = focused->get_CurrentIsPassword(&isPassword);
         if (!IsSelectionPasswordReadable(passwordResult, isPassword)) {
             error = isPassword ? "PASSWORD_DOCUMENT" : "PASSWORD_QUERY_FAILED";
+            break;
+        }
+        CONTROLTYPEID type = 0;
+        if (focused->get_CurrentControlType(&type) == S_OK &&
+            accessibility_focus::IsReadOnlyVirtualDocument(focused, type)) {
+            error = "UIA_DOCUMENT_READ_ONLY";
             break;
         }
 
@@ -585,32 +607,34 @@ inline bool TryReadFocusedDocumentTextWithUiAutomation(HWND focusWindow,
             break;
         }
 
-        hr = focused->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&textPattern));
-        if (FAILED(hr) || !textPattern) {
-            error = "UIA_TEXT_PATTERN_UNAVAILABLE";
-            break;
-        }
-        hr = textPattern->get_DocumentRange(&documentRange);
-        if (FAILED(hr) || !documentRange) {
-            error = "UIA_DOCUMENT_RANGE_UNAVAILABLE";
-            break;
-        }
         BSTR text = nullptr;
-        const int request = static_cast<int>((std::min<size_t>)(maxChars + 1, 0x7FFFFFFF));
-        if (FAILED(documentRange->GetText(request, &text)) || !text) {
+        if (SUCCEEDED(focused->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&textPattern))) &&
+            textPattern) {
+            const int request = static_cast<int>((std::min<size_t>)(maxChars + 1, 0x7FFFFFFF));
+            hr = textPattern->get_DocumentRange(&documentRange);
+            if (SUCCEEDED(hr) && documentRange) hr = documentRange->GetText(request, &text);
+        }
+        if (!text && SUCCEEDED(focused->GetCurrentPatternAs(
+                UIA_ValuePatternId, IID_PPV_ARGS(&valuePattern))) && valuePattern) {
+            hr = valuePattern->get_CurrentValue(&text);
+        }
+        if (FAILED(hr) || !text) {
+            SysFreeString(text);
             error = "UIA_DOCUMENT_TEXT_UNAVAILABLE";
             break;
         }
-        documentText.assign(text, SysStringLen(text));
-        SysFreeString(text);
-        if (documentText.size() > maxChars) {
-            documentText.clear();
+        const UINT length = SysStringLen(text);
+        if (length > maxChars) {
+            SysFreeString(text);
             error = "DOCUMENT_TOO_LARGE";
             break;
         }
+        documentText.assign(text, length);
+        SysFreeString(text);
         ok = true;
     } while (false);
 
+    if (valuePattern) valuePattern->Release();
     if (documentRange) documentRange->Release();
     if (textPattern) textPattern->Release();
     if (focused) focused->Release();
@@ -625,12 +649,7 @@ inline bool TryReadFocusedDocumentTextWithWin32(HWND focusWindow,
                                                 std::string& error) {
     documentText.clear();
     error = "WIN32_DOCUMENT_UNAVAILABLE";
-    wchar_t className[64] = {};
-    if (!focusWindow || !GetClassNameW(focusWindow, className, 64) ||
-        (_wcsicmp(className, L"Edit") != 0 &&
-         _wcsnicmp(className, L"RichEdit", 8) != 0)) {
-        return false;
-    }
+    if (!IsNativeEditWindow(focusWindow)) return false;
     if (GetWindowLongPtrW(focusWindow, GWL_STYLE) & ES_PASSWORD) {
         error = "PASSWORD_DOCUMENT";
         return false;
@@ -684,7 +703,11 @@ inline bool TryReadFocusedDocumentText(HWND focusWindow,
         return true;
     }
     documentText.clear();
-    error = win32Error.empty() ? uiaError : win32Error;
+    error = uiaError;
+    if (!win32Error.empty()) {
+        if (!error.empty()) error += '+';
+        error += win32Error;
+    }
     if (error.empty()) error = "DOCUMENT_NOT_AVAILABLE";
     return false;
 }

@@ -346,6 +346,10 @@ inline bool TryReadFromElement(IUIAutomationElement* pElement, POINT pt, bool ha
     CONTROLTYPEID ct = 0;
     pElement->get_CurrentControlType(&ct);
     result.controlType = GetControlTypeName(ct);
+    if (accessibility_focus::IsReadOnlyVirtualDocument(pElement, ct)) {
+        result.failReason = "FOCUSED_DOCUMENT_READ_ONLY";
+        return false;
+    }
 
     if (TryGetValueText(pElement, maxTextCharacters, result)) return true;
 
@@ -541,6 +545,16 @@ inline InputContextResult ReadInputFieldTextUIA(const std::wstring& windowTitle,
             return result;
         }
 
+        CONTROLTYPEID focusedType = 0;
+        if (pFocused->get_CurrentControlType(&focusedType) == S_OK &&
+            accessibility_focus::IsVirtualEditor(pFocused, focusedType)) {
+            // An unreadable virtual editor must not send surrounding document text.
+            if (result.failReason.empty()) result.failReason = "FOCUSED_EDIT_UNREADABLE";
+            pFocused->Release();
+            pAutomation->Release();
+            return result;
+        }
+
         if (TryWalkParentsForText(pAutomation, pFocused, uiaPt, hasCaretPt,
                                   maxTextCharacters, result)) {
             pFocused->Release();
@@ -689,7 +703,9 @@ inline SensitiveFocusAnchor CaptureSensitiveFocusAnchor() {
     if (!anchor.foreground) return anchor;
     GUITHREADINFO guiInfo = {};
     guiInfo.cbSize = sizeof(guiInfo);
-    if (GetGUIThreadInfo(GetWindowThreadProcessId(anchor.foreground, nullptr), &guiInfo)) {
+    if (GetGUIThreadInfo(GetWindowThreadProcessId(anchor.foreground, nullptr), &guiInfo) &&
+        guiInfo.hwndFocus &&
+        GetAncestor(guiInfo.hwndFocus, GA_ROOT) == GetAncestor(anchor.foreground, GA_ROOT)) {
         anchor.focus = guiInfo.hwndFocus;
     }
     return anchor;
@@ -796,6 +812,15 @@ inline DeliveryTargetAction DeliveryTargetActionFromProbe(int answer) {
     return DeliveryTargetAction::Deliver;
 }
 
+inline DeliveryTargetAction ManualRetryDeliveryAction(int answer, bool sameStopFocus,
+                                                       bool focusIdentifiesNativeEdit) {
+    if (answer == kSensitiveProbeSensitive) return DeliveryTargetAction::RejectSensitive;
+    if (answer == kSensitiveProbeSafe && sameStopFocus && focusIdentifiesNativeEdit) {
+        return DeliveryTargetAction::Deliver;
+    }
+    return DeliveryTargetAction::CopyToClipboard;
+}
+
 // A password answer is valid only for the same foreground root that produced
 // it. Every actual probe answer is non-negative; -1 means "not run".
 inline bool CanReuseDeliveryProbeAnswer(int answer, HWND answerRoot, HWND currentRoot) {
@@ -810,9 +835,9 @@ inline bool CanReuseDeliveryProbeAnswer(int answer, HWND answerRoot, HWND curren
 // It has its own single-flight flag (separate from the field reader) because it
 // runs before the focused-field read, and both guards are released by their own
 // worker thread.
-inline std::shared_ptr<std::atomic<int>> BeginSensitiveFocusProbe() {
+inline std::shared_ptr<std::atomic<int>> BeginSensitiveFocusProbe(
+    const SensitiveFocusAnchor& anchor = CaptureSensitiveFocusAnchor()) {
     auto state = std::make_shared<std::atomic<int>>(kSensitiveProbeUnknownNotStarted);
-    const SensitiveFocusAnchor anchor = CaptureSensitiveFocusAnchor();
 
     const int initial = InitialSensitiveProbeAnswer(
         anchor.foreground != nullptr, anchor.focus != nullptr,
@@ -858,23 +883,24 @@ inline std::shared_ptr<std::atomic<int>> BeginSensitiveFocusProbe() {
                                            CLSCTX_INPROC_SERVER, IID_IUIAutomation,
                                            (void**)&pAutomation)) && pAutomation) {
                 IUIAutomationElement* pFocused = nullptr;
-                if (SUCCEEDED(accessibility_focus::FocusedElementWithinWindow(
-                        pAutomation, anchor.foreground, &pFocused)) && pFocused) {
+                // Prefer the captured keyboard HWND, which can be a narrower native
+                // control than the top-level window. The browser gate is still enforced.
+                if (GetAncestor(anchor.focus, GA_ROOT) == GetAncestor(anchor.foreground, GA_ROOT) &&
+                    SUCCEEDED(accessibility_focus::FocusedElementWithinWindow(
+                        pAutomation, anchor.focus, &pFocused)) && pFocused) {
                     // The password property is read first: an explicit hit is
                     // conclusive on its own and needs no window handle at all.
                     const int passwordState = ReadPasswordQueryState(pFocused);
-                    bool hasWindowHandle = false;
+                    HWND nativeWindow = nullptr;
                     bool anchorMatched = false;
                     if (passwordState == kPasswordQueryNotPassword) {
-                        UIA_HWND nativeWindow = nullptr;
-                        if (SUCCEEDED(pFocused->get_CurrentNativeWindowHandle(&nativeWindow)) &&
-                            nativeWindow != nullptr) {
-                            hasWindowHandle = true;
-                            anchorMatched = MatchesSensitiveFocusAnchor(
-                                reinterpret_cast<HWND>(nativeWindow), anchor);
-                        }
+                        nativeWindow = accessibility_focus::BackingWindow(
+                            pAutomation, pFocused, anchor.focus);
+                        const auto current = CaptureSensitiveFocusAnchor();
+                        anchorMatched = current.foreground == anchor.foreground &&
+                            current.focus == anchor.focus && MatchesSensitiveFocusAnchor(nativeWindow, anchor);
                     }
-                    answer = SensitiveProbeAnswerFromUia(passwordState, hasWindowHandle,
+                    answer = SensitiveProbeAnswerFromUia(passwordState, nativeWindow != nullptr,
                                                          anchorMatched);
                     pFocused->Release();
                 } else {

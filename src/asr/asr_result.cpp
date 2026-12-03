@@ -20,8 +20,16 @@ std::wstring Lower(std::wstring text) {
     return text;
 }
 
+bool IsExplicitNonRetryableFailure(const std::wstring& lower) {
+    return Contains(lower, L"quota exhausted") || Contains(lower, L"quota exceeded") ||
+           Contains(lower, L"insufficient quota") || Contains(lower, L"45000420") ||
+           Contains(lower, L"额度耗尽") || Contains(lower, L"配额耗尽") ||
+           Contains(lower, L"http 401") || Contains(lower, L"http 403");
+}
+
 AsrFailureReason ClassifyFailureReason(const std::wstring& text) {
     const std::wstring lower = Lower(text);
+    if (IsExplicitNonRetryableFailure(lower)) return AsrFailureReason::AuthOrConfig;
     if (Contains(lower, L"timeout") || Contains(lower, L"timed out")) {
         return AsrFailureReason::Timeout;
     }
@@ -101,6 +109,13 @@ const char* AsrFailureReasonDebugName(AsrFailureReason reason) {
 
 bool IsOperationalAsrError(const std::wstring& text) {
     return ClassifyAsrResult(text).kind == AsrResultKind::OperationalError;
+}
+
+bool IsManualAsrRetryEligible(AsrResultClassification result, bool authorizedTarget,
+                              bool selectionRewrite, size_t pcmBytes) {
+    return authorizedTarget && !selectionRewrite && pcmBytes >= 8000 && pcmBytes <= 2 * 1024 * 1024 &&
+        result.kind == AsrResultKind::OperationalError &&
+        (result.reason == AsrFailureReason::Timeout || result.reason == AsrFailureReason::Network);
 }
 
 bool IsUsableAsrTextForContext(const std::wstring& text) {
@@ -232,17 +247,7 @@ bool ShouldRunFallback(const Config& primary,
                        bool selfAbortOrStaleAttempt) {
     if (fallbackAlreadyAttempted || selfAbortOrStaleAttempt) return false;
     if (!IsFallbackAsrEnabled(primary)) return false;
-    const std::wstring lower = Lower(text);
-    if (Contains(lower, L"quota exhausted") ||
-        Contains(lower, L"quota exceeded") ||
-        Contains(lower, L"insufficient quota") ||
-        Contains(lower, L"45000420") ||
-        Contains(lower, L"额度耗尽") ||
-        Contains(lower, L"配额耗尽") ||
-        Contains(lower, L"http 401") ||
-        Contains(lower, L"http 403")) {
-        return false;
-    }
+    if (IsExplicitNonRetryableFailure(Lower(text))) return false;
     return ClassifyAsrResult(text).kind == AsrResultKind::OperationalError;
 }
 

@@ -88,6 +88,7 @@ void DispatchAsrFinalText(HWND targetWindow,
 
     auto* msg = new AsrFinalMessage;
     msg->attemptId = metadata.attemptId;
+    msg->manualRetry = metadata.manualRetry;
     msg->allowCancelledAttempt = metadata.allowCancelledAttempt;
     msg->bundledPostProcessApplied = metadata.bundledPostProcessApplied;
     msg->text = text;
@@ -99,6 +100,7 @@ void DispatchAsrFinalText(HWND targetWindow,
     msg->selection = metadata.selection;
     msg->stopRootWindow = metadata.stopRootWindow;
     msg->stopRootProcessId = metadata.stopRootProcessId;
+    msg->retryStopFocus = metadata.retryStopFocus;
 
     if (needLlm) {
         SetLastRawAsrText(text);

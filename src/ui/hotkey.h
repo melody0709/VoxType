@@ -58,6 +58,7 @@ void UninstallKeyboardHook();
 // Suspends the global listener while a VoxType.HotkeyEdit holds focus, so that
 // control can capture the currently configured key instead of it being consumed.
 void SetHotkeyListenerSuspended(bool suspended);
+void SetLearningEditNotifications(bool enabled);
 
 void ApplyUiFont(HWND hwnd, HFONT font = nullptr);
 LRESULT CALLBACK HotkeyEditWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);

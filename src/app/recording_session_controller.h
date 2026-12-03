@@ -23,6 +23,10 @@ struct HudUpdateWithOptionsMessage {
 
 void StartRecordingSession();
 void StopRecordingSession();
+void ToggleMicrophoneTest();
+void CancelMicrophoneTest();
+bool HandleMicrophoneTestHotkey(WPARAM command);
+void OnMicrophoneTestTimer();
 
 void BeginCaptureOnly();
 void DiscardPendingCapture();
@@ -60,7 +64,7 @@ void SetStopDelayRestoreCapsLock(bool restore);
 bool IsStopDelayHeldForRepress();
 void SetStopDelayHeldForRepress(bool held);
 void SetCaptureConfigStale(bool stale);
-HWND CaptureEffectiveStopRootWindow(DWORD* processId = nullptr);
+HWND CaptureEffectiveStopRootWindow(DWORD* processId = nullptr, HWND* focusWindow = nullptr);
 void CapturePendingStopAnchor();
 void ClearPendingStopAnchor();
 

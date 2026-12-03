@@ -34,6 +34,7 @@ bool copyOnClose = false;
 HWND externalCopyOwner = nullptr;
 bool expectExclusion = true;
 bool liveInput = false;
+bool pretendScrcpy = false;
 bool imeOpen = true;
 DWORD imeConversion = IME_CMODE_NATIVE;
 DWORD imeSentence = 0;
@@ -95,6 +96,15 @@ HANDLE TestOpenProcess(DWORD desiredAccess, BOOL inheritHandle, DWORD pid) {
         return nullptr;
     }
     return ::OpenProcess(desiredAccess, inheritHandle, pid);
+}
+
+BOOL TestQueryFullProcessImageNameW(HANDLE process, DWORD flags, LPWSTR name, PDWORD size) {
+    if (!pretendScrcpy) return ::QueryFullProcessImageNameW(process, flags, name, size);
+    constexpr wchar_t path[] = LR"(C:\Apps\scrcpy.exe)";
+    if (*size < std::size(path)) return FALSE;
+    std::memcpy(name, path, sizeof(path));
+    *size = static_cast<DWORD>(std::size(path) - 1);
+    return TRUE;
 }
 
 BOOL TestGetGUIThreadInfo(DWORD threadId, GUITHREADINFO* info) {
@@ -200,6 +210,7 @@ namespace debug_log { void Write(const char*, ...) {} }
 #define GetForegroundWindow TestGetForegroundWindow
 #define GetWindowThreadProcessId TestGetWindowThreadProcessId
 #define OpenProcess TestOpenProcess
+#define QueryFullProcessImageNameW TestQueryFullProcessImageNameW
 #define GetGUIThreadInfo TestGetGUIThreadInfo
 #define SendInput TestSendInput
 #define GetTickCount64 TestGetTickCount64
@@ -213,6 +224,7 @@ namespace debug_log { void Write(const char*, ...) {} }
 #undef GetForegroundWindow
 #undef GetWindowThreadProcessId
 #undef OpenProcess
+#undef QueryFullProcessImageNameW
 #undef GetGUIThreadInfo
 #undef SendInput
 #undef GetTickCount64
@@ -223,9 +235,80 @@ namespace debug_log { void Write(const char*, ...) {} }
 #undef ImmSetConversionStatus
 #undef ImmReleaseContext
 
+LRESULT CALLBACK ClipboardProbeWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_RENDERFORMAT) {
+        platform::OnClipboardRenderFormat(static_cast<UINT>(wParam));
+        return 0;
+    }
+    if (msg == WM_TIMER && wParam == kClipboardRestoreTimer) {
+        platform::OnClipboardRestoreTimer();
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+HWND CreateClipboardProbeOwner() {
+    WNDCLASSW ownerClass{};
+    ownerClass.lpfnWndProc = ClipboardProbeWindowProc;
+    ownerClass.hInstance = GetModuleHandleW(nullptr);
+    ownerClass.lpszClassName = L"VoxType.ClipboardProbeOwner";
+    const ATOM windowClass = RegisterClassW(&ownerClass);
+    assert(windowClass);
+    return CreateWindowW(ownerClass.lpszClassName, L"", 0, 0, 0, 0, 0, nullptr, nullptr,
+                         ownerClass.hInstance, nullptr);
+}
+
 int main(int argc, char** argv) {
     _set_error_mode(_OUT_TO_STDERR);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    if ((argc == 3 || argc == 4) && std::strcmp(argv[1], "--live-protected-paste") == 0) {
+        HWND foreground = GetForegroundWindow();
+        DWORD pid = 0;
+        GetWindowThreadProcessId(foreground, &pid);
+        if (!pid || pid != std::strtoul(argv[2], nullptr, 10)) return 2;
+
+        g_mainWindow = CreateClipboardProbeOwner();
+        assert(g_mainWindow);
+        liveInput = true;
+        exclusionFormat = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+        g_config.restoreClipboardAfterPaste = true;
+        const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        assert(SUCCEEDED(apartment));
+        std::wstring previousClipboard;
+        const bool previousText = selection_context::ReadClipboardText(previousClipboard);
+        InjectionContext context;
+        context.stopRootWindow = foreground;
+        context.stopRootProcessId = pid;
+        context.copyToClipboardOnFailure = false;
+        std::wstring sample = L"剪贴板保护复验";
+        if (argc == 4) sample += std::to_wstring(std::strtoul(argv[3], nullptr, 10));
+        const auto outcome = platform::PasteTextImeAwareWithOutcome(sample, false, &context);
+        std::printf("shortcut_pending=%d reason=%s\n", outcome.clipboardReadPending,
+                    platform::InjectionFailureReasonName(outcome.reason));
+        WPARAM completion = 0;
+        const ULONGLONG start = GetTickCount64();
+        while (outcome.clipboardReadPending && !completion && GetTickCount64() - start < 2000) {
+            MSG message;
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                if (message.message == kClipboardDiagnosticMessage &&
+                    (message.wParam == kClipboardShortcutRead ||
+                     message.wParam == kClipboardShortcutUnread)) {
+                    completion = message.wParam;
+                }
+                DispatchMessageW(&message);
+            }
+            if (!completion) MsgWaitForMultipleObjects(0, nullptr, FALSE, 25, QS_ALLINPUT);
+        }
+        platform::CleanupClipboardOnExit();
+        std::wstring currentClipboard;
+        const bool currentText = selection_context::ReadClipboardText(currentClipboard);
+        const bool restored = previousText == currentText && previousClipboard == currentClipboard;
+        std::printf("target_read=%d clipboard_text_restored=%d\n",
+                    completion == kClipboardShortcutRead, restored);
+        DestroyWindow(g_mainWindow);
+        CoUninitialize();
+        return outcome.clipboardReadPending && completion == kClipboardShortcutRead && restored ? 0 : 1;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--live-snapshot-probe") == 0) {
         const DWORD before = GetClipboardSequenceNumber();
         selection_context::ClipboardSnapshot snapshot;
@@ -254,6 +337,31 @@ int main(int argc, char** argv) {
     assert(!selection_context::IsSelectionPasswordReadable(S_OK, TRUE));
     assert(!selection_context::IsSelectionPasswordReadable(E_FAIL, FALSE));
     assert(!selection_context::IsSelectionPasswordReadable(S_FALSE, FALSE));
+    using platform::PasteShortcut;
+    using platform::ScrcpyPasteOptionsFromCommandLine;
+    const auto defaultScrcpy = ScrcpyPasteOptionsFromCommandLine(LR"("C:\Apps\scrcpy.exe" --shortcut-mod=lalt)");
+    assert(defaultScrcpy.shortcut == PasteShortcut::CtrlV);
+    assert(defaultScrcpy.Check(L"中文") == InjectionFailureReason::None);
+    assert(!defaultScrcpy.autosyncDisabled && !platform::ReadScrcpyPasteOptions(nullptr).autosyncDisabled);
+    const auto oneWayScrcpy = ScrcpyPasteOptionsFromCommandLine(L"scrcpy.exe --no-clipboard-autosync");
+    assert(oneWayScrcpy.shortcut == PasteShortcut::LeftAltV);
+    assert(oneWayScrcpy.autosyncDisabled && oneWayScrcpy.Check(L"中文") == InjectionFailureReason::None);
+    assert(ScrcpyPasteOptionsFromCommandLine(L"scrcpy.exe --no-clipboard-autosync --shortcut-mod rctrl,lalt")
+           .shortcut == PasteShortcut::LeftAltV);
+    assert(ScrcpyPasteOptionsFromCommandLine(L"scrcpy.exe --no-clipboard-autosync --shortcut-mod=lctrl")
+           .shortcut == PasteShortcut::CtrlV);
+    assert(ScrcpyPasteOptionsFromCommandLine(L"scrcpy.exe --shortcut-mod=lalt+lctrl --no-clipboard-autosync")
+           .Check(L"中文") == InjectionFailureReason::UnsupportedScrcpyPasteShortcut);
+    assert(!ScrcpyPasteOptionsFromCommandLine(L"scrcpy.exe -- --no-clipboard-autosync")
+                .autosyncDisabled);
+    assert(!ScrcpyPasteOptionsFromCommandLine(L"scrcpy.exe --window-title --no-clipboard-autosync")
+                .autosyncDisabled);
+    assert(ScrcpyPasteOptionsFromCommandLine(L"scrcpy.exe --no-audio --no-clipboard-autosync")
+           .autosyncDisabled);
+    const auto legacyScrcpy =
+        ScrcpyPasteOptionsFromCommandLine(L"scrcpy.exe --legacy-paste --no-clipboard-autosync");
+    assert(legacyScrcpy.Check(L"中文") == InjectionFailureReason::ScrcpyLegacyPaste);
+    assert(legacyScrcpy.Check(L"English") == InjectionFailureReason::None);
     // The clipboard belongs to a window station. Use a private station and
     // desktop so these tests never read or replace the user's clipboard.
     const auto oldStation = GetProcessWindowStation();
@@ -263,8 +371,7 @@ int main(int argc, char** argv) {
     const auto desktop = CreateDesktopW(L"ClipboardTest", nullptr, nullptr, 0,
                                          GENERIC_ALL, nullptr);
     assert(desktop && SetThreadDesktop(desktop));
-    HWND owner = CreateWindowExW(0, L"STATIC", L"ClipboardTest", 0,
-                                  0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+    HWND owner = CreateClipboardProbeOwner();
     assert(owner);
     g_mainWindow = owner;
     exclusionFormat = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
@@ -442,6 +549,8 @@ int main(int argc, char** argv) {
     assert(consume);
     std::promise<HWND> ready;
     auto target = ready.get_future();
+    std::promise<void> firstReceived;
+    auto receipt = firstReceived.get_future();
     std::jthread worker([&](std::stop_token stop) {
         assert(SetThreadDesktop(desktop));
         HWND peerEdit = CreateWindowExW(0, L"EDIT", L"", ES_AUTOHSCROLL,
@@ -449,11 +558,18 @@ int main(int argc, char** argv) {
         assert(peerEdit);
         ready.set_value(peerEdit);
         WaitForSingleObject(consume, INFINITE);
+        bool acknowledged = false;
         while (!stop.stop_requested()) {
             MSG message;
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
+            }
+            wchar_t peerText[64]{};
+            if (!acknowledged && GetWindowTextW(peerEdit, peerText, std::size(peerText)) > 0 &&
+                std::wstring_view(peerText) == L"first") {
+                firstReceived.set_value();
+                acknowledged = true;
             }
             Sleep(1);
         }
@@ -483,15 +599,17 @@ int main(int argc, char** argv) {
     testForeground = testFocus = nullptr;
     testTickOffset = 0;
     SetEvent(consume);
+    // Do not open the clipboard from this thread while the edit consumes WM_PASTE.
+    assert(receipt.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    bool restored = false;
     for (int wait = 0; wait < 1000; ++wait) {
         MSG message;
         PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
-        if (selection_context::ReadClipboardText(text) && text == L"original") break;
+        restored = selection_context::ReadClipboardText(text) && text == L"original";
+        if (restored) break;
         Sleep(1);
     }
-    assert(text == L"original");
-    GetWindowTextW(peerEdit, editText, 64);
-    assert(std::wstring(editText) == L"first");
+    assert(restored);
     worker.request_stop();
     worker.join();
     CloseHandle(consume);
@@ -929,6 +1047,77 @@ int main(int argc, char** argv) {
         platform::CleanupClipboardOnExit();
     }
 
+    // A protected shortcut only exposes its delayed text to the target.
+    {
+        HWND shortcutTarget = CreateWindowW(L"STATIC", L"Shortcut target", 0, 0, 0, 10, 10,
+                                            nullptr, nullptr, nullptr, nullptr);
+        HWND otherReader = CreateWindowW(L"STATIC", L"Other reader", 0, 0, 0, 10, 10,
+                                         nullptr, nullptr, nullptr, nullptr);
+        assert(shortcutTarget && otherReader);
+        testForeground = testFocus = shortcutTarget;
+        g_config.restoreClipboardAfterPaste = true;
+        pretendScrcpy = true;
+        expectExclusion = true;
+        InjectionContext shortcutContext;
+        shortcutContext.attemptId = 42;
+        for (int mode = 0; mode < 4; ++mode) {
+            shortcutContext.copyToClipboardOnFailure = mode >= 2;
+            assert(selection_context::SetClipboardText(L"original", owner,
+                                                       GetClipboardSequenceNumber()).written);
+            const UINT previousShortcuts = pasteShortcuts;
+            const auto outcome = platform::PasteTextImeAwareWithOutcome(
+                L"中文上屏", false, &shortcutContext);
+            assert(outcome.clipboardReadPending && outcome.reason == InjectionFailureReason::None);
+            assert(pasteShortcuts == previousShortcuts + 1);
+            assert(OpenClipboard(otherReader));
+            assert(GetClipboardData(exclusionFormat));
+            assert(!GetClipboardData(CF_UNICODETEXT));
+            CloseClipboard();
+            assert(platform::s_shortcutPaste.delayedText);
+            if (mode == 0) {
+                assert(OpenClipboard(shortcutTarget));
+                HANDLE rendered = GetClipboardData(CF_UNICODETEXT);
+                assert(rendered);
+                const auto* chars = static_cast<const wchar_t*>(GlobalLock(rendered));
+                assert(chars && std::wstring_view(chars) == L"中文上屏");
+                GlobalUnlock(rendered);
+                CloseClipboard();
+                platform::OnClipboardRestoreTimer();
+                assert(platform::s_clipboardPastePending);
+            } else if (mode == 3) {
+                assert(selection_context::SetClipboardText(L"external", otherReader,
+                                                           GetClipboardSequenceNumber()).written);
+            }
+
+            testTickOffset = 1000;
+            platform::OnClipboardRestoreTimer();
+            testTickOffset = 0;
+            assert(!platform::s_clipboardPastePending);
+            assert(selection_context::ReadClipboardText(text));
+            assert(text == (mode == 2 ? L"中文上屏" : mode == 3 ? L"external" : L"original"));
+            if (mode == 2) assert(IsClipboardFormatAvailable(exclusionFormat));
+
+            bool sawCompletion = false;
+            MSG message;
+            while (PeekMessageW(&message, owner, kClipboardDiagnosticMessage,
+                                kClipboardDiagnosticMessage, PM_REMOVE)) {
+                if (message.wParam != kClipboardShortcutRead &&
+                    message.wParam != kClipboardShortcutUnread) continue;
+                assert(message.lParam == 42);
+                assert(message.wParam == (mode == 0 ? kClipboardShortcutRead
+                                                    : kClipboardShortcutUnread));
+                sawCompletion = true;
+            }
+            assert(sawCompletion);
+        }
+        pretendScrcpy = false;
+        g_config.restoreClipboardAfterPaste = false;
+        testForeground = testFocus = nullptr;
+        expectExclusion = false;
+        DestroyWindow(otherReader);
+        DestroyWindow(shortcutTarget);
+    }
+
     // 7. Fail-open privacy rule vs explicit password skip, copyToClipboardOnFailure=false, and rewrite fallback
     {
         assert(selection_context::SetClipboardText(L"unchanged", owner,
@@ -1030,6 +1219,36 @@ int main(int argc, char** argv) {
         testForeground = testFocus = nullptr;
         DestroyWindow(pwdEdit);
         DestroyWindow(switchTarget);
+    }
+
+    // Delayed retry must match the actual Edit within the still-foreground window.
+    {
+        HWND retryRoot = CreateWindowW(L"STATIC", L"Retry root", 0, 0, 0, 200, 80,
+                                       nullptr, nullptr, nullptr, nullptr);
+        HWND original = CreateWindowW(L"EDIT", L"", WS_CHILD, 0, 0, 100, 24,
+                                       retryRoot, nullptr, nullptr, nullptr);
+        HWND next = CreateWindowW(L"EDIT", L"", WS_CHILD, 0, 24, 100, 24,
+                                   retryRoot, nullptr, nullptr, nullptr);
+        assert(retryRoot && original && next);
+        assert(selection_context::IsNativeEditWindow(original));
+        assert(!selection_context::IsNativeEditWindow(retryRoot));
+        testForeground = retryRoot;
+        testFocus = next;
+        InjectionContext retry;
+        retry.stopRootWindow = retryRoot;
+        retry.stopRootProcessId = GetCurrentProcessId();
+        retry.verifiedDeliveryFocus = original;
+        retry.copyToClipboardOnFailure = false;
+        const auto failed = platform::PasteTextImeAwareWithOutcome(L"do not type", false, &retry);
+        assert(failed.reason == InjectionFailureReason::RetryTargetUnverified && !failed.delivered);
+        assert(!platform::SendUnicodeText(L"do not type", retryRoot, original));
+        assert(!GetWindowTextLengthW(original) && !GetWindowTextLengthW(next));
+
+        testFocus = original;
+        const auto delivered = platform::PasteTextImeAwareWithOutcome(L"retry", true, &retry);
+        assert(delivered.delivered && GetWindowTextLengthW(original) == 5 && !GetWindowTextLengthW(next));
+        testForeground = testFocus = nullptr;
+        DestroyWindow(retryRoot);
     }
 
     // 8. SendUnicodeText target binding & foreground switch during capturePreSelection

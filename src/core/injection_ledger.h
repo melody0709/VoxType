@@ -52,6 +52,7 @@ struct Record {
     InjectionMethod method = InjectionMethod::Unknown;
     HWND targetWindow = nullptr;  // top level window the injection went to
     HWND focusWindow = nullptr;   // focused child at injection time (may be null)
+    DWORD focusProcessId = 0;
     DWORD tickMs = 0;             // GetTickCount() at injection time
     uint64_t sequence = 0;
     bool hasPreSelection = false;

@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  Current version: <code>v0.13.2</code> &nbsp;|&nbsp; 🇨🇳 <a href="doc/README_zh.md">中文版</a>
+  Current version: <code>v0.13.3</code> &nbsp;|&nbsp; 🇨🇳 <a href="doc/README_zh.md">中文版</a>
 </p>
 
 https://github.com/user-attachments/assets/36243dc2-cfc8-41fb-b0cf-6e558f02cd5e
@@ -104,6 +104,8 @@ the packager re-extracts and hashes each result before publishing it.
   - Default CapsLock: Short press toggles Caps Lock, long press 300ms triggers voice input
   - The recording hotkey stays active while Settings is open (press it to try it out); it is suspended only while this input box holds focus
 - `Partial result` — Live typewriter preview while speaking; applies to every streaming backend (Local, Qwen, Volcano Engine, Doubao IME, Qwen IME Free)
+- `Fast paste + clipboard history` — Checked by default. When checked, clipboard-based dictation can appear in Win+V. Uncheck it to exclude VoxType's paste text from Windows clipboard history and restore the previous clipboard where the target supports protected paste.
+  - **scrcpy:** With the box unchecked, regular sessions paste with Ctrl+V. VoxType excludes its temporary clipboard write from Win+V and restores the original clipboard after the paste. A later clipboard update from scrcpy itself can still enter Win+V. Start scrcpy with `--no-clipboard-autosync --shortcut-mod=lalt` for one-way paste via Left Alt+V. VoxType offers recovery for Chinese and other non-ASCII text if `--legacy-paste` is enabled. [scrcpy clipboard controls](https://github.com/Genymobile/scrcpy/blob/v3.3.4/doc/control.md#copy-paste)
 - `Start VoxType when I sign in to Windows` registers the current user's
   Windows Run entry. It is off by default and can be safely enabled for either
   the MSI or Portable build; saving after moving a Portable folder corrects its
@@ -155,10 +157,10 @@ the packager re-extracts and hashes each result before publishing it.
   - ASR Mode: `bigmodel_nostream` (recommended, highest accuracy) / `bigmodel_async` (best latency) / `bigmodel` (real-time partial)
   - Model Version: `Seed-ASR 2.0 (duration)` / `Seed-ASR 2.0 (concurrent)` / `BigASR 1.0 (duration)` / `BigASR 1.0 (concurrent)`
   - `[Advanced...]` (810×800) groups the low-frequency tuning: Hotwords ID/Name and Correct-table ID/Name from the self-learning platform, `Enable history context` + history turns, `end_window_size`, `force_to_speech_time`, the `enable_ddc` / `enable_nonstream` / `enable_poi_fc` / `enable_music_fc` protocol switches, and the free-form Extra Params JSON editor.
-  - `Use focused input field text as context` — Reads current input field text as ASR context (UIA/MSAA/WM_GETTEXT layered fallback, input field priority, history fallback)
+  - `Use focused input field text as context` — Reads the focused field through Windows accessibility in desktop apps or the companion extension in supported browsers. The field takes priority over history.
   - `Reuse common vocabulary (vocabulary.json)` — Sends the shared Vocabulary tab word list with the request
 - **Qwen ASR (DashScope)**: `API Key` (DPAPI encrypted) + model profile dropdown + profile-specific Endpoint + `Language` + `Chunk ms` + Audio 3 vocabulary/punctuation/VAD options + `Test Connection`
-  - `Use focused input field text as ASR context` — Reads the focused input field as ASR context (same layered UIA/MSAA/WM_GETTEXT reader as Volcano Engine, tail-first truncation to the provider's 400-character budget). On by default.
+  - `Use focused input field text as ASR context` — Reads up to the last 400 characters through the same desktop reader or browser companion as Volcano Engine. On by default.
   - `History ctx` → `Use recent recognition results` + `Rounds` (1–5, default 3) — Adds recent final transcripts to `input.context`; when neither the field nor the history has text, the vocabulary is sent as a domain word list. On by default; turn it off to stop forwarding earlier transcripts. A recording that began in a password control never enters that history: the sensitive-focus probe is fail-closed, so an unverifiable focus is logged (`focus_unknown`) and skipped rather than uploaded later
   - New installs default to `qwen-audio-3.1-asr-flash-message`; existing configurations preserve their selected model.
   - Audio 3 defaults use the configured Beijing Workspace domain; no region selector is exposed.
@@ -182,7 +184,9 @@ the packager re-extracts and hashes each result before publishing it.
   - `Debug log` enables local Qwen protocol diagnostics; it does not change the recognition result.
 - Cloud ASR backends handle recognition remotely; when VAD is enabled, Qwen and Volcano Engine use local streaming VAD trim, batch cloud backends use batch VAD trim before upload, and Qwen IME Free/Doubao IME upload full raw PCM/Opus without local VAD because their services perform segmentation. Local punctuation models are still bypassed for cloud backends
 - **Voice text cleanup for every backend (off by default).** `Punctuation` selects `Keep all punctuation` (default), `Replace with spaces` (punctuation becomes spaces) or `No end punctuation` (drop one trailing punctuation per line), and `Space between Chinese & English` inserts spaces on script boundaries. Both follow the rules reverse-engineered from the official Doubao IME: exact punctuation sets, a trailing-punctuation keep set, a numeric bypass so `50%` and `3.14` survive, and the AutoSpace predicates. With the shipped defaults the final text is passed through byte-for-byte, which `tests/text_post_process_test.cpp` pins.
-- **Learning from your own edits (off by default; every backend).** When enabled, every paste is followed by one read-back of the focused document, a local `原词 → 改词` pair is extracted and stored, and the learned word joins the hotword list (up to 64 entries, lowest weight, never the 50-weight super-hotword tier, never replacing explicit vocabulary). **Learned words are uploaded as hotwords by the cloud backends that have a hotword channel (Qwen, Volcengine)** — that is the only way such a word can influence recognition, so treat the switch as "may send document-derived words to the service". Turning it off stops both the read-back and the use of already-learned words; `Clear learned data` in General deletes the store. Sensitive focus fails closed: nothing is read back and nothing is written. `asr_learning_enabled` (the General-tab checkbox), `asr_learning_reflect_delay_ms` and `asr_learning_max_pairs` are the keys.
+- **Learning from your own edits (off by default).** After dictation, edit the text in the same supported native control within 60 seconds. VoxType takes a local snapshot after keyboard edits. Confirming the same correction in two separate dictations activates a low-weight hotword. You can view and delete individual pairs in Vocabulary or clear them all in General & Input. The switch also permits supported ASR providers to receive confirmed words as hotwords. Learning requires a verified safe focus and currently covers native controls that support read-back. `asr_learning_reflect_delay_ms` sets the idle wait after an edit (default 2,500 ms, zero disables observation).
+- **Retry the last recording.** After an eligible network failure or timeout, use the tray command within 30 seconds. VoxType temporarily keeps one audio buffer in memory for verified non-sensitive dictation. Automatic insertion requires the same verified native Edit or RichEdit control. Browser and custom editors use clipboard fallback when enabled, or tray `Copy Last Transcript`.
+- **Test Mic / Hotkey.** In General & Input, start the test and hold your normal recording shortcut. The HUD reports whether the microphone picked up sound. The test processes audio levels locally.
 - **Doubao session context (`doubao_context_enabled`, default off)** uploads recent chat turns and hotwords together with the session start, in the `extra["context"]` field the official SDK uses. The service accepts it, but A/B runs showed no transcript change, so it stays off; leave it off if you do not want document text sent to the service.
 
 **Audio & Advanced tab**
@@ -282,7 +286,7 @@ CHANGELOG.md        — Version change log
 <summary><strong>Known Limitations</strong></summary>
 
 - Local, Baidu, MiMo, and MAI results are finalized after recording; Qwen, Volcano Engine, and Doubao IME can show partial HUD during recording, with final text pasted after release
-- Text injection primarily via clipboard + Ctrl+V (or Unicode in preservation mode); when focus is lost, the foreground window switched after stop, or a read-only/shell/elevated UIPI target blocks injection, non-sensitive transcripts are automatically preserved on the clipboard and available via tray `Copy Last Transcript`
+- When VoxType detects a blocked or failed insertion, the clipboard fallback can preserve eligible text if enabled. With clipboard history off, look for it on the current clipboard or use tray `Copy Last Transcript`. A scrcpy clipboard read confirms that scrcpy received the text. Check the Android field to confirm insertion.
 - Model files are large (~3GB), first load takes a few seconds
 
 </details>
@@ -294,6 +298,7 @@ See [CHANGELOG.md](CHANGELOG.md)
 
 **Recent Updates:**
 
+- **v0.13.3** — Added protected paste for scrcpy, restored Codex desktop input-field reads, added short-lived recording retry and a local microphone test, and made correction learning follow keyboard edits
 - **v0.13.1** — Added pre-injection target readiness and stop-anchor window-switch guards (`copy_to_clipboard_on_failure`, `clipboard_fallback_on_window_switch`), automatic clipboard fallback for non-sensitive transcripts when focus is lost/uneditable, tray menu `Copy Last Transcript`, and fixed the LLM HUD notice timer overwrite
 - **v0.11.9** — Stopped asking browsers for accessibility (which permanently slowed them down until a browser restart) and replaced the browser focused-field read with an optional Chrome/Edge companion extension over native messaging; the browser path now fails closed instead of falling back to UI Automation
 - **v0.11.8** — Added opt-in voice text cleanup (punctuation modes and CJK/Latin spacing, off by default), local learning from your own edits, and an off-by-default Doubao session-context upload; hardened the shared text, vocabulary and prompt paths so every other backend stays byte-identical by default

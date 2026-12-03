@@ -9,6 +9,7 @@
 #include "ui_strings.h"
 #include "ui_theme.h"
 #include "vocabulary_manager.h"
+#include "injection_ledger.h"
 #include "path_service.h"
 #include "utils.h"
 
@@ -64,7 +65,7 @@ void TabVocabulary::CreateControls(HWND parent) {
     AddVocabControl(btnOpenFolder);
 
     const int groupBoxY = topY + S(UiStyle::ActionBtnH) + S(10);
-    const int groupH = S(416);
+    const int groupH = S(UiStyle::VocabEditorGroupH);
     HWND vocabGroup = CreateWindowW(L"BUTTON", text.vocabGroupTitle, WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
                                     S(30), groupBoxY, S(788), groupH, parent,
                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_VOCAB_TAB_GROUP)),
@@ -94,6 +95,16 @@ void TabVocabulary::CreateControls(HWND parent) {
     HWND hintLabel = CreateHint(parent, S(30), footerY + S(24), S(788), S(UiStyle::LabelH),
                                 text.vocabFormatHint);
     AddVocabControl(hintLabel);
+
+    const int learnedY = footerY + S(UiStyle::VocabLearnedRowOffsetY);
+    const int comboX = UiStyle::ContentLeft + UiStyle::VocabLearnedLabelW;
+    AddVocabControl(CreateLabel(parent, S(UiStyle::ContentLeft), learnedY,
+        S(UiStyle::VocabLearnedLabelW), S(UiStyle::LabelH), text.vocabLearnedLabel));
+    AddVocabControl(CreateCombo(parent, IDC_VOCAB_LEARNED, S(comboX), learnedY,
+        S(UiStyle::VocabLearnedComboW), S(UiStyle::ComboH)));
+    AddVocabControl(CreateButton(parent, IDC_VOCAB_LEARNED_DELETE,
+        S(comboX + UiStyle::VocabLearnedComboW + UiStyle::VocabLearnedActionGap), learnedY,
+        S(UiStyle::VocabLearnedDeleteW), S(UiStyle::ActionBtnH), text.vocabLearnedRemove));
 }
 
 void TabVocabulary::DestroyControls() {
@@ -101,12 +112,32 @@ void TabVocabulary::DestroyControls() {
         if (c && IsWindow(c)) DestroyWindow(c);
     }
     m_controls.clear();
+    m_learned.clear();
 }
 
 void TabVocabulary::Show(bool visible) {
     for (HWND c : m_controls) {
         ShowWindow(c, visible ? SW_SHOW : SW_HIDE);
     }
+    if (visible && !m_controls.empty()) RefreshLearnedCorrections(GetParent(m_controls.front()));
+}
+
+void TabVocabulary::RefreshLearnedCorrections(HWND parent) {
+    HWND combo = GetDlgItem(parent, IDC_VOCAB_LEARNED);
+    if (!combo) return;
+    m_learned = learning_store::Load();
+    ComboBox_ResetContent(combo);
+    const auto& text = ui_strings::UiText();
+    if (m_learned.empty()) ComboBox_AddString(combo, text.vocabLearnedEmpty);
+    for (const auto& entry : m_learned) {
+        const auto label = entry.hits >= learning_store::kRequiredObservations
+            ? ui_strings::Format(text.vocabLearnedActive, entry.original, entry.corrected)
+            : ui_strings::Format(text.vocabLearnedCandidate, entry.original, entry.corrected,
+                                 entry.hits, learning_store::kRequiredObservations);
+        ComboBox_AddString(combo, label.c_str());
+    }
+    ComboBox_SetCurSel(combo, 0);
+    EnableWindow(GetDlgItem(parent, IDC_VOCAB_LEARNED_DELETE), !m_learned.empty());
 }
 
 void TabVocabulary::LoadControls(HWND parent, const Config& cfg) {
@@ -156,6 +187,20 @@ void TabVocabulary::SaveControls(HWND parent, Config& cfg) {
 
 bool TabVocabulary::HandleCommand(HWND parent, WORD notifyCode, WORD controlId, HWND control) {
     switch (controlId) {
+    case IDC_VOCAB_LEARNED:
+        if (notifyCode == CBN_DROPDOWN) RefreshLearnedCorrections(parent);
+        return true;
+    case IDC_VOCAB_LEARNED_DELETE: {
+        const int selected = ComboBox_GetCurSel(GetDlgItem(parent, IDC_VOCAB_LEARNED));
+        if (selected < 0 || static_cast<size_t>(selected) >= m_learned.size()) return true;
+        const auto& entry = m_learned[static_cast<size_t>(selected)];
+        const bool removed = learning_store::Remove(entry.original, entry.corrected);
+        if (removed) injection_ledger::Invalidate();
+        RefreshLearnedCorrections(parent);
+        const auto& text = ui_strings::UiText();
+        SetStatus(parent, removed ? text.vocabLearnedRemoved : text.vocabLearnedRemoveFailed);
+        return true;
+    }
     case IDC_VOCAB_TAB_EDIT_FILE: {
         vocabulary_manager::EnsureVocabularyFileTemplate();
         const std::wstring vocabPath = vocabulary_manager::GetVocabularyFilePath();

@@ -36,7 +36,8 @@ void WasapiCapture::Release() {
 }
 
 bool WasapiCapture::InitCOM() {
-    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    // Endpoint setup runs on the UI thread, which also uses the STA OLE clipboard.
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (hr == RPC_E_CHANGED_MODE) {
         // The thread already owns a different COM apartment. COM APIs remain
         // usable, but this call did not increment the init count and therefore
@@ -282,10 +283,11 @@ void WasapiCapture::CaptureThread() {
                 continue;
             }
 
-            if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
+            const bool previewOnly = IsMicrophonePreviewOnly();
+            if (!previewOnly && (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) {
                 audio_diagnostics::RecordCaptureDiscontinuity();
             }
-            if (numFrames > 0 && (flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
+            if (!previewOnly && numFrames > 0 && (flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
                 if (m_nativeIsFloat) {
                     audio_diagnostics::RecordWasapiFloatPacket(
                         nullptr, numFrames, m_nativeChannels, nullptr, true);
@@ -352,11 +354,11 @@ void WasapiCapture::CaptureThread() {
                         mono.assign(srcFloat, srcFloat + numFrames);
                     }
 
-                    if (m_nativeIsFloat) {
+                    if (!previewOnly && m_nativeIsFloat) {
                         audio_diagnostics::RecordWasapiFloatPacket(
                             reinterpret_cast<const float*>(captureData), numFrames,
                             m_nativeChannels, mono.data(), false);
-                    } else {
+                    } else if (!previewOnly) {
                         audio_diagnostics::RecordWasapiPcm16Packet(
                             reinterpret_cast<const int16_t*>(captureData), numFrames,
                             m_nativeChannels, mono.data(), false);
@@ -366,7 +368,9 @@ void WasapiCapture::CaptureThread() {
                 g_audioLevel.store(CalculateAudioLevelFloat(mono.data(), numFrames, 1));
 
                 resampledPcm.clear();
-                m_resampler.Process(std::span<const float>(mono.data(), numFrames), resampledPcm);
+                if (!previewOnly) {
+                    m_resampler.Process(std::span<const float>(mono.data(), numFrames), resampledPcm);
+                }
                 const UINT32 written = static_cast<UINT32>(resampledPcm.size());
                 const int16_t* out = resampledPcm.data();
 

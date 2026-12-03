@@ -19,6 +19,7 @@
 #include "browser_target.h"
 #include "accessibility_focus.h"
 #include "input_context.h"
+#include "selection_context.h"
 
 #include <cwchar>
 #include <cwctype>
@@ -82,6 +83,76 @@ void TestBrowserClassification() {
            "an Electron host with a Chromium window class stays out of the browser path");
     Expect(Classify(L"", L"chrome_widgetwin_1") == Kind::NotBrowser,
            "an unknown process stays out of the browser path");
+}
+
+void TestScopedFocusPreference() {
+    struct Element {
+        BOOL hasFocus = FALSE;
+        Element* descendant = nullptr;
+        HRESULT searchResult = S_OK;
+        TreeScope scope = TreeScope_None;
+        void AddRef() {}
+        HRESULT get_CurrentHasKeyboardFocus(BOOL* out) {
+            *out = hasFocus;
+            return S_OK;
+        }
+        HRESULT FindFirst(TreeScope requestedScope, IUIAutomationCondition*, Element** out) {
+            scope = requestedScope;
+            *out = descendant;
+            return searchResult;
+        }
+    };
+    const auto find = accessibility_focus::detail::FindFocusInTree<Element>;
+    Element editor{TRUE};
+    Element root{TRUE, &editor};
+    Element* focused = nullptr;
+    Expect(find(&root, nullptr, &focused) == S_OK && focused == &editor &&
+               root.scope == TreeScope_Descendants,
+           "the focused virtual editor outranks its also-focused native host");
+    root.descendant = nullptr;
+    Expect(find(&root, nullptr, &focused) == S_OK && focused == &root,
+           "a focused native control without a focused descendant is still returned");
+    root.searchResult = E_FAIL;
+    Expect(FAILED(find(&root, nullptr, &focused)) && !focused,
+           "a failed descendant search cannot grant focus to the ancestor");
+}
+
+int ProbeLiveNativeFocus(HWND targetWindow) {
+    if (!IsWindow(targetWindow) || browser_target::IdentifyTopLevel(targetWindow).IsBrowser()) {
+        std::cout << "live native focus: no eligible target window\n";
+        return 1;
+    }
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 1;
+    const auto field = input_context::ReadInputFieldTextUIA(L"", targetWindow, 400);
+    bool backingVerified = false;
+    {
+        Microsoft::WRL::ComPtr<IUIAutomation> automation;
+        Microsoft::WRL::ComPtr<IUIAutomationElement> focused;
+        if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(automation.GetAddressOf()))) &&
+            SUCCEEDED(accessibility_focus::FocusedElementWithinWindow(
+                automation.Get(), targetWindow, focused.GetAddressOf())) && focused &&
+            input_context::ReadPasswordQueryState(focused.Get()) == input_context::kPasswordQueryNotPassword) {
+            const HWND backing = accessibility_focus::BackingWindow(
+                automation.Get(), focused.Get(), targetWindow);
+            backingVerified = input_context::MatchesSensitiveFocusAnchor(backing, {targetWindow, targetWindow});
+        }
+    }
+    std::wstring document;
+    std::string reason;
+    const bool documentRead = backingVerified &&
+        selection_context::TryReadFocusedDocumentText(targetWindow, document, reason);
+    CoUninitialize();
+    const auto target = browser_target::IdentifyWindow(targetWindow);
+    std::cout << "live native focus: target=" << Narrow(target.exeImageName.c_str())
+              << " focus_class=" << field.focusWindowClass << " control=" << field.controlType
+              << " field_layer=" << input_context::LayerName(field.successLayer)
+              << " field_chars=" << field.inputFieldText.size()
+              << " field_reason=" << field.failReason
+              << " backing_verified=" << backingVerified
+              << " document_read=" << documentRead << " document_chars=" << document.size()
+              << " document_reason=" << reason << '\n';
+    return documentRead && !field.inputFieldText.empty() ? 0 : 1;
 }
 
 void TestFocusClassification() {
@@ -157,6 +228,21 @@ void TestFocusClassification() {
                SensitiveProbeAnswerFromBrowser(FocusState::Sensitive)) ==
                DeliveryTargetAction::RejectSensitive,
            "only an explicit browser password answer rejects delivery");
+    Expect(input_context::ManualRetryDeliveryAction(input_context::kSensitiveProbeSafe, true, true) ==
+               DeliveryTargetAction::Deliver,
+           "manual retry delivers to a verified safe native edit");
+    Expect(input_context::ManualRetryDeliveryAction(input_context::kSensitiveProbeSafe, false, true) ==
+               DeliveryTargetAction::CopyToClipboard,
+           "a safe control in the same window is not the original stop focus");
+    Expect(input_context::ManualRetryDeliveryAction(input_context::kSensitiveProbeSafe, true, false) ==
+               DeliveryTargetAction::CopyToClipboard,
+           "same renderer HWND cannot authorize retry into a different virtual field");
+    Expect(input_context::ManualRetryDeliveryAction(input_context::kSensitiveProbeSensitive, false, false) ==
+               DeliveryTargetAction::RejectSensitive,
+           "manual retry suppresses delivery and clipboard fallback in a password target");
+    Expect(input_context::ManualRetryDeliveryAction(input_context::kSensitiveProbeUnknownBrowserIdentity, true, false) ==
+               DeliveryTargetAction::CopyToClipboard,
+           "manual retry keeps an unverified target out of the injection path");
 
     browser_bridge::QueryResult blank;
     blank.ok = blank.hasFocus = blank.identityMatched = blank.noTextFocus = true;
@@ -824,6 +910,9 @@ void TestCancelledTransport() {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--live-native-focus") {
+        return ProbeLiveNativeFocus(reinterpret_cast<HWND>(static_cast<UINT_PTR>(std::stoull(argv[2]))));
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--live-browser-geometry") {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         std::ifstream file(std::filesystem::path(argv[2]), std::ios::binary);
@@ -861,6 +950,7 @@ int main(int argc, char** argv) {
         return matched ? 0 : 1;
     }
     TestBrowserClassification();
+    TestScopedFocusPreference();
     TestFocusClassification();
     TestFramingValidation();
     TestHelloParsing();

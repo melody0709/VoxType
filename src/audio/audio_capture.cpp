@@ -37,6 +37,11 @@ WasapiCapture g_wasapiCapture;
 #pragma comment(lib, "winmm.lib")
 
 static std::atomic<IVadDetector*> s_activeVadDetector{nullptr};
+static std::atomic<bool> s_previewOnly{false};
+
+bool IsMicrophonePreviewOnly() {
+    return s_previewOnly.load(std::memory_order_relaxed);
+}
 
 IVadDetector* GetActiveVadDetector() {
     return s_activeVadDetector.load(std::memory_order_acquire);
@@ -68,11 +73,14 @@ void CALLBACK WaveInProc(HWAVEIN waveIn, UINT msg, DWORD_PTR, DWORD_PTR param1, 
     auto* header = reinterpret_cast<WAVEHDR*>(param1);
     if (!header) return;
 
-    if (header->dwBytesRecorded > 0 &&
-        !g_captureSuppressed.load(std::memory_order_acquire)) {
-        const BYTE* begin = reinterpret_cast<const BYTE*>(header->lpData);
-        audio_diagnostics::RecordWaveInPcm16(begin, header->dwBytesRecorded);
+    const bool hasSamples = header->dwBytesRecorded > 0 &&
+        !g_captureSuppressed.load(std::memory_order_acquire);
+    const BYTE* begin = reinterpret_cast<const BYTE*>(header->lpData);
+    if (hasSamples) {
         g_audioLevel.store(CalculateAudioLevel(std::span<const BYTE>(begin, header->dwBytesRecorded)));
+    }
+    if (hasSamples && !IsMicrophonePreviewOnly()) {
+        audio_diagnostics::RecordWaveInPcm16(begin, header->dwBytesRecorded);
 
         EnterCriticalSection(&g_audioLock);
         if (!g_captureSuppressed.load(std::memory_order_acquire)) {
@@ -118,7 +126,9 @@ void CALLBACK WaveInProc(HWAVEIN waveIn, UINT msg, DWORD_PTR, DWORD_PTR param1, 
 }
 
 bool StartAudioCapture(std::wstring& error,
-                       AudioCaptureStartFailure* failure) {
+                       AudioCaptureStartFailure* failure,
+                       bool previewOnly) {
+    s_previewOnly.store(previewOnly, std::memory_order_relaxed);
     if (failure) *failure = {};
     if (g_mainWindow) KillTimer(g_mainWindow, kMicKeepAliveTimer);
 
@@ -127,8 +137,8 @@ bool StartAudioCapture(std::wstring& error,
         CloseAudioCapture();
     } else if (deviceOpen) {
         if (g_captureSuppressed.load(std::memory_order_acquire)) {
-            if (audio_diagnostics::NormalizeMode(g_config.diagnosticAudioMode) != L"off" ||
-                g_config.enableDebugMode) {
+            if (!previewOnly && (audio_diagnostics::NormalizeMode(g_config.diagnosticAudioMode) != L"off" ||
+                g_config.enableDebugMode)) {
                 audio_diagnostics::ResetCapture();
             } else {
                 audio_diagnostics::CancelCapture();
@@ -152,8 +162,8 @@ bool StartAudioCapture(std::wstring& error,
     g_audioCaptureFailureWasapi.store(false, std::memory_order_relaxed);
     g_audioCaptureFailurePending.store(false, std::memory_order_release);
 
-    if (audio_diagnostics::NormalizeMode(g_config.diagnosticAudioMode) != L"off" ||
-        g_config.enableDebugMode) {
+    if (!previewOnly && (audio_diagnostics::NormalizeMode(g_config.diagnosticAudioMode) != L"off" ||
+        g_config.enableDebugMode)) {
         audio_diagnostics::ResetCapture();
     } else {
         audio_diagnostics::CancelCapture();

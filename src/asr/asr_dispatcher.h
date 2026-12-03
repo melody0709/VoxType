@@ -12,6 +12,7 @@ inline constexpr int kDeliveryProbeNotRun = -1;
 
 struct AsrFinalMetadata {
     uint64_t attemptId = 0;
+    bool manualRetry = false;
     // Watchdog-driven recovery may continue after the primary streaming
     // attempt has been cancelled.  Keep this explicit so stale primary/LLM
     // messages remain rejected while the watchdog's own fallback result can
@@ -28,10 +29,12 @@ struct AsrFinalMetadata {
     SelectionContext selection;
     HWND stopRootWindow = nullptr;
     DWORD stopRootProcessId = 0;
+    HWND retryStopFocus = nullptr;
 };
 
 struct AsrFinalMessage {
     uint64_t attemptId = 0;
+    bool manualRetry = false;
     bool allowCancelledAttempt = false;
     bool bundledPostProcessApplied = false;
     std::wstring text;
@@ -43,12 +46,15 @@ struct AsrFinalMessage {
     SelectionContext selection;
     HWND stopRootWindow = nullptr;
     DWORD stopRootProcessId = 0;
+    HWND retryStopFocus = nullptr;
     int deliveryProbeAnswer = kDeliveryProbeNotRun;
     HWND deliveryProbeRootWindow = nullptr;
+    HWND deliveryProbeFocusWindow = nullptr;
 };
 
 struct LlmFinalMessage {
     uint64_t attemptId = 0;
+    bool manualRetry = false;
     bool allowCancelledAttempt = false;
     bool bundledPostProcessApplied = false;
     std::wstring text;
@@ -61,8 +67,10 @@ struct LlmFinalMessage {
     SelectionContext selection;
     HWND stopRootWindow = nullptr;
     DWORD stopRootProcessId = 0;
+    HWND retryStopFocus = nullptr;
     int deliveryProbeAnswer = kDeliveryProbeNotRun;
     HWND deliveryProbeRootWindow = nullptr;
+    HWND deliveryProbeFocusWindow = nullptr;
 };
 
 using AsrLlmRefineFn = void (*)(const AsrFinalMessage& finalMessage);

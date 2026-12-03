@@ -2,6 +2,14 @@
 
 > 🇨🇳 [中文版](doc/CHANGELOG_zh.md)
 
+## v0.13.3 (2026-12-03)
+
+- Fixed a WASAPI COM conflict that prevented protected paste from taking a clipboard snapshot while the microphone stayed open after recording. Protected scrcpy paste supports regular Ctrl+V and the explicit shortcut with `--no-clipboard-autosync`. The HUD points to transcript recovery for non-ASCII text with `--legacy-paste` or an unread clipboard.
+- Restored focused-field and edit read-back in Codex desktop. The window-scoped lookup prefers the focused editor and verifies its native host. Chrome and Edge continue to use the companion extension.
+- Correction learning now watches supported native controls for keyboard edits for up to 60 seconds. Two independent confirmations activate a low-priority hotword. Vocabulary can show or remove individual learned corrections.
+- The tray can retry eligible network failures and timeouts from a recording held in memory for up to 30 seconds. Automatic insertion requires the same verified native input control. Browser and custom editors use transcript recovery. Volcano Engine retries use a separate connection.
+- Added a local mic and hotkey test. The opt-in dictation organizer now has explicit rules for spoken corrections, name spellings and quoted examples.
+
 ## v0.13.2 (2026-11-15)
 
 ### Delivery Privacy & Clipboard Resilience

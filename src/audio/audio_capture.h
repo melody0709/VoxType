@@ -37,7 +37,9 @@ inline float CalculateAudioLevel(const BYTE* data, DWORD bytes) {
     return data ? CalculateAudioLevel(std::span<const BYTE>(data, bytes)) : 0.0f;
 }
 void CALLBACK WaveInProc(HWAVEIN waveIn, UINT msg, DWORD_PTR, DWORD_PTR param1, DWORD_PTR);
-bool StartAudioCapture(std::wstring& error, AudioCaptureStartFailure* failure = nullptr);
+bool StartAudioCapture(std::wstring& error, AudioCaptureStartFailure* failure = nullptr,
+                       bool previewOnly = false);
+bool IsMicrophonePreviewOnly();
 std::vector<BYTE> StopAudioCapture();
 void CloseAudioCapture();
 std::vector<float> PcmToFloat(const std::vector<BYTE>& pcm);

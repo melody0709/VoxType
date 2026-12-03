@@ -1,5 +1,13 @@
 # 浏览器 UIA 无障碍触发的持续性能下降：VoxType 影响核实与修复方案
 
+## Codex 桌面输入框回归（2026-12-03）
+
+Windows Codex 桌面版的外层 `ChatGPT.exe` 窗口和实际编辑器同时报告键盘焦点。外层窗口没有文本模式，内层编辑器支持 `TextPattern` 和 `ValuePattern`，但自身没有原生 HWND。UIA 探测定位到编辑器后可以读取文本，沿同进程 Control View 祖先链能核对其承载窗口。旧实现先返回宿主窗口，导致录音前的字段上下文为空，编辑后的学习读回也失败。
+
+参考 ZenCrop `src/selection/SelectionTextAcquirer.cpp` 的窗口内定位和目标身份核验。VoxType 优先检查捕获窗口内的焦点后代，对无 HWND 的编辑器核对同进程承载窗口。扩展失联 `not_connected` 与内部页 `restricted_page` 仍按浏览器桥接结果处理，两条路径都结束本次读取。浏览器性能需单独以 Speedometer 对照验收。
+
+实机用新构建的取字函数读取当时聚焦的 Codex 输入框，结果为 `control=Edit field_layer=L2_UIA_VALUE field_chars=7 backing_verified=1 document_read=1 document_chars=7`。只记录层级和字符数。完整构建测试、24 项架构守卫和扩展 worker 契约通过。此轮未重新跑 Speedometer，也未用真实语音请求验证千问收到的字段。
+
 > 日期：2026-10-13
 >
 > 状态：浏览器隔离与配套扩展已实现；2026-10-13 已做 Chrome CDP 联调并获用户实际口述确认。完整性能对照、Edge/真实混合 DPI 双屏与商店分发仍未签收。当前验证以 `doc/browser-bridge-validation.md` 为准。

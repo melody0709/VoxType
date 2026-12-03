@@ -30,6 +30,8 @@
 
 namespace learning_store {
 
+inline constexpr int kRequiredObservations = 2;
+
 struct Entry {
     std::wstring original;
     std::wstring corrected;
@@ -57,6 +59,7 @@ bool Add(const std::wstring& original,
 
 // Deletes the backing file and drops the in-memory cache.
 bool Clear();
+bool Remove(const std::wstring& original, const std::wstring& corrected);
 
 size_t Count(const LoadingPolicy& policy = LoadingPolicy{});
 

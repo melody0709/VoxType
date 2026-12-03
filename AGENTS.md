@@ -102,6 +102,7 @@ Windows 11  语音输入法工具：托盘常驻，按住快捷键录音松开�
 ## 不要轻易做的事
 
 - **【A】非浏览器的 UIA 查询也必须限定在捕获的 HWND 内**：统一走 `accessibility_focus::FocusedElementWithinWindow()` / `ElementFromWindow()`（`src/core/accessibility_focus.h`）。禁止 `GetFocusedElement()` 与全局 `ElementFromPoint()`：后台线程查询期间切入 Chrome 会把请求送进浏览器，事后核对 HWND 已经太晚。MSAA 只可读取同根、仍非浏览器的捕获 HWND；页面内坐标只可用于已有元素的 RangeFromPoint。host 检测在单实例互斥体前，桌面管道监听必须在成功拿到互斥体后，避免重复启动偷走连接/清掉 readiness。
+- **【A】桌面宿主与虚拟输入框可同时报告键盘焦点**：在捕获的 HWND 内优先选择报告焦点的后代，再考虑宿主。虚拟控件无自身 HWND 时，敏感探测须在同进程 UIA 控件祖先链找到真实承载 HWND，并复核前台与焦点锚点仍一致；密码属性仍只取自实际选中的元素。找不到承载窗口时维持 Unknown。Codex 桌面编辑器实测覆盖此形态。
 - 不要把 LLM 接成默认纠错，容易乱改用户意思。
 - 不要让 UI 线程加载模型或等待 ASR。
 - 不要为了"恢复浏览器内的字段上下文"而重新启用浏览器 UIA/MSAA，也不要加"临时回落一次"的开关：Chromium 的无障碍模式是进程级的，一次就够且不可撤销（见踩坑规则【A】）。要么走配套扩展 `extensions/browser-bridge/`，要么接受浏览器内没有上下文。
