@@ -158,7 +158,7 @@ if "!VOXTYPE_TEST_MODE!"=="1" (
     rem replay target from rotting silently. It was unlinkable for a whole
     rem refactor cycle before 2026-09-28 because nothing verified it.
     echo Building offline protocol/request regression tests...
-    "%CMAKE_EXE%" --build --preset x64-release --target qwen_free_protocol_test qwen_audio_json_test llm_refine_test audio_diagnostics_test asr_json_protocol_test asr_result_classification_test cloud_asr_timeout_test hud_pagination_test dialog_positioning_test audio_resampler_test clipboard_test text_post_process_test correction_learning_test browser_bridge_test ui_strings_test message_forward_test asr_audio_replay
+    "%CMAKE_EXE%" --build --preset x64-release --target qwen_free_protocol_test qwen_audio_json_test llm_refine_test audio_diagnostics_test asr_json_protocol_test asr_result_classification_test cloud_asr_timeout_test hud_pagination_test hud_action_test dialog_positioning_test audio_resampler_test clipboard_test text_post_process_test correction_learning_test browser_bridge_test ui_strings_test message_forward_test asr_audio_replay
     if not "!ERRORLEVEL!"=="0" exit /b !ERRORLEVEL!
     set "VOXTYPE_TEST_EXE=%BUILD_ROOT%\artifacts\tests\qwen_free_protocol_test.exe"
     if not exist "!VOXTYPE_TEST_EXE!" (
@@ -239,6 +239,14 @@ if "!VOXTYPE_TEST_MODE!"=="1" (
     )
     echo Running HUD pagination regression tests...
     "!VOXTYPE_HUD_PAGINATION_TEST_EXE!"
+    if not "!ERRORLEVEL!"=="0" exit /b !ERRORLEVEL!
+    set "VOXTYPE_HUD_ACTION_TEST_EXE=%BUILD_ROOT%\artifacts\tests\hud_action_test.exe"
+    if not exist "!VOXTYPE_HUD_ACTION_TEST_EXE!" (
+        echo ERROR: HUD action test executable was not produced: !VOXTYPE_HUD_ACTION_TEST_EXE!
+        exit /b 1
+    )
+    echo Running HUD action regression tests...
+    "!VOXTYPE_HUD_ACTION_TEST_EXE!"
     if not "!ERRORLEVEL!"=="0" exit /b !ERRORLEVEL!
     set "VOXTYPE_DIALOG_POSITIONING_TEST_EXE=%BUILD_ROOT%\artifacts\tests\dialog_positioning_test.exe"
     if not exist "!VOXTYPE_DIALOG_POSITIONING_TEST_EXE!" (

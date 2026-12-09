@@ -74,7 +74,8 @@ flowchart LR
 | `src/asr/text_post_process.h` / `src/asr/text_post_process.cpp` | 在 `DispatchAsrFinalText` 中、所有消费者（历史、provider 上下文、上屏）之前执行的本地文本清理：三种标点模式（`keep_all` / `space_replace` / `remove_trailing`）配逆向得出的标点集合、尾标点保留集与纯数字旁路，以及 CJK/拉丁/数字边界加空格。用户未显式开启时逐字节惰性 |
 | `src/asr/cloud_asr_common.h` / `src/asr/cloud_asr_common.cpp` | 云端 replay buffer、自适应 finalize timeout、空 final retry 辅助、`ComputeCloudAsrPostStopWatchdogMs()`（共享的停录后看门狗预算：primary final 等待 + retry 预留，带上限），以及 replay 可行性算术 `EstimateCloudAsrReplaySendMs()` / `CloudAsrReplayFitsInBudget()` |
 | `src/asr/asr_diagnostics.h` / `src/asr/asr_diagnostics.cpp` | 把公共 `Config` stage 路由和 provider 终态映射到 `audio_diagnostics`，provider 不直接写文件 |
-| `src/ui/hud.h` / `src/ui/hud.cpp` | HUD 窗口、Direct2D/DirectWrite 渲染、托盘图标、UI 资源创建/销毁 |
+| `src/ui/hud.h` / `src/ui/hud.cpp` | HUD 窗口、Direct2D/DirectWrite 渲染、零抢焦点可交互动作胶囊、托盘图标、UI 资源创建/销毁 |
+| `src/ui/hud_action.h` / `src/ui/hud_action.cpp` | 可交互 HUD 纯 DIP 布局、同心圆角按钮几何、代理对安全预览文本清理与点击命中测试 |
 | `src/ui/hud_pagination.h` / `src/ui/hud_pagination.cpp` | HUD 文本行换行、分页计算与可视范围裁剪 |
 | `src/ui/ui_types.h` | UI 布局度量、颜色常量、控件 ID、DPI 辅助常量 |
 | `src/ui/ui_theme.h` / `src/ui/ui_theme.cpp` | UI 字体与画刷等 GDI/DirectWrite 主题资源生命周期管理 |
@@ -232,9 +233,10 @@ DLL/模型和 Portable 配置错误地按工具 exe 所在目录解析。
 
 录音时显示底部居中的无边框胶囊 HUD。当前实现使用 Direct2D/DirectWrite：
 
-- `WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED` 创建悬浮窗。
-- Direct2D 绘制胶囊背景、细边框和 5 根音量条。
-- DirectWrite 绘制状态文本，并用 DIP 进行测量和布局。
+- `WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE` 创建零抢焦点悬浮窗；常规录音/状态胶囊附加 `WS_EX_TRANSPARENT` 保持鼠标穿透，仅在展示可交互补救胶囊时关闭穿透（同时 `WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`，点击不夺走目标窗口焦点）。
+- Direct2D 绘制胶囊背景、细边框、5 根音量条，以及可交互模式下的两行状态/省略号预览与右侧同心圆角动作按钮（`复制` / `重试`）。
+- DirectWrite 绘制状态、预览与按钮文本，并用 DIP 进行测量、布局和 `CreateEllipsisTrimmingSign` 截断。
+- 鼠标悬停在可交互 HUD 上时通过 `TrackMouseEvent(TME_LEAVE)` 暂停自动隐藏（带 30 秒安全上限），移出后短延迟收起，右键可立即关闭。
 - Win32 窗口尺寸使用当前窗口 DPI 将 DIP 转为物理像素，避免高 DPI 下文本裁切。
 - 录音回调计算每个音频 buffer 的 PCM RMS，归一化后驱动音量条。
 - 音量条使用 attack/release 平滑，录音期间通过约 33ms 定时器重绘。

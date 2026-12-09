@@ -2,6 +2,14 @@
 
 > 🇨🇳 [中文版](doc/CHANGELOG_zh.md)
 
+## v0.13.4 (2026-12-09)
+
+### Interactive Actionable HUD (Direct Copy & Retry)
+- **In-HUD transcript preview & one-click copy**: When insertion cannot be confirmed (e.g., preservation mode Unicode input into an unverified target, unread scrcpy shortcut paste), delivery fails without automatic clipboard fallback, a queued fallback is cancelled by an external clipboard change, or LLM refinement fails while the raw ASR transcript is preserved, the HUD now shows the status header together with a single-line ellipsized preview of the recognized transcript and a concentric `[Copy]` pill button (clicking the preview body also copies). Password-field privacy gating remains unchanged: sensitive transcripts are never shown or offered for copy.
+- **In-HUD retry action**: When ASR fails with an eligible in-memory retry recording, the HUD displays a `[Retry]` pill button directly on the capsule instead of requiring a trip to the tray menu (which remains available as a fallback).
+- **Zero focus stealing & hover-to-hold**: The HUD now uses `WS_EX_NOACTIVATE` plus `WM_MOUSEACTIVATE` (`MA_NOACTIVATE`) so clicking `[Copy]` or `[Retry]` never steals focus or caret from the target application. Non-interactive recording/status capsules remain click-through (`WS_EX_TRANSPARENT`). Hovering over an actionable HUD pauses its auto-hide timer (with a 30s safety cap) and resumes shortly after the cursor leaves; right-clicking dismisses it immediately.
+- **Pure layout & hit-test module (`src/ui/hud_action.*`)**: Added pure DIP layout, preview text sanitization (surrogate-pair safe), and hit-test helpers with offline regression coverage in `tests/hud_action_test.cpp`.
+
 ## v0.13.3 (2026-12-03)
 
 - Fixed a WASAPI COM conflict that prevented protected paste from taking a clipboard snapshot while the microphone stayed open after recording. Protected scrcpy paste supports regular Ctrl+V and the explicit shortcut with `--no-clipboard-autosync`. The HUD points to transcript recovery for non-ASCII text with `--legacy-paste` or an unread clipboard.

@@ -49,6 +49,7 @@ add_executable(VoxType WIN32
     src/app/recording_session_controller.cpp
     src/app/asr_attempt_manager.cpp
     src/app/asr_probe_service_impl.cpp
+    src/ui/hud_action.cpp
     src/ui/hud_pagination.cpp
     src/app/resources.rc
     src/core/path_service.cpp
@@ -393,6 +394,22 @@ set_target_properties(hud_pagination_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/../../artifacts/tests"
 )
 add_test(NAME hud_pagination_test COMMAND hud_pagination_test)
+
+add_executable(hud_action_test
+    tests/hud_action_test.cpp
+    src/ui/hud_action.cpp
+)
+target_compile_definitions(hud_action_test PRIVATE UNICODE _UNICODE)
+target_include_directories(hud_action_test PRIVATE
+    "${CMAKE_SOURCE_DIR}/src/ui"
+)
+if(MSVC)
+    target_compile_options(hud_action_test PRIVATE /O2 /EHsc /utf-8)
+endif()
+set_target_properties(hud_action_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/../../artifacts/tests"
+)
+add_test(NAME hud_action_test COMMAND hud_action_test)
 
 add_executable(dialog_positioning_test
     tests/dialog_positioning_test.cpp

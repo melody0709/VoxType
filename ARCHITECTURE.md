@@ -79,7 +79,8 @@ Since v0.6.0, the source code is organized into multiple modules. Current source
 | `src/asr/text_post_process.h` / `src/asr/text_post_process.cpp` | Local voice-text cleanup applied inside `DispatchAsrFinalText` before every consumer (history, provider context, injection): the three punctuation modes (`keep_all` / `space_replace` / `remove_trailing`) with the reverse-engineered punctuation sets, trailing keep set and numeric bypass, plus CJK/Latin/digit boundary spacing. Byte-for-byte inert unless the user opts in |
 | `src/asr/cloud_asr_common.h` / `src/asr/cloud_asr_common.cpp` | Cloud replay buffer, adaptive finalize timeout, empty-final retry helpers, `ComputeCloudAsrPostStopWatchdogMs()` (shared post-stop watchdog budget: primary final wait + retry reserve, capped) and the replay-fit arithmetic `EstimateCloudAsrReplaySendMs()` / `CloudAsrReplayFitsInBudget()` |
 | `src/asr/asr_diagnostics.h` / `src/asr/asr_diagnostics.cpp` | Maps shared `Config` stage routing and provider outcomes into `audio_diagnostics` without provider-specific file I/O |
-| `src/ui/hud.h` / `src/ui/hud.cpp` | HUD window, Direct2D/DirectWrite rendering, tray icon, UI resource creation/deletion |
+| `src/ui/hud.h` / `src/ui/hud.cpp` | HUD window, Direct2D/DirectWrite rendering, non-activating interactive action capsule, tray icon, UI resource creation/deletion |
+| `src/ui/hud_action.h` / `src/ui/hud_action.cpp` | Actionable HUD pure DIP layout, concentric pill button geometry, UTF-16-safe preview sanitization, and click hit-testing |
 | `src/ui/hud_pagination.h` / `src/ui/hud_pagination.cpp` | HUD text line wrapping, paging calculations, and display clipping |
 | `src/ui/ui_types.h` | UI layout dimensions, colors, control constants, DPI metrics |
 | `src/ui/ui_theme.h` / `src/ui/ui_theme.cpp` | UI GDI/DirectWrite font and brush theme resource lifecycle management |
@@ -277,9 +278,10 @@ and Portable config resolution do not accidentally follow the tool executable.
 
 A borderless capsule HUD is displayed at the bottom center during recording. The current implementation uses Direct2D/DirectWrite:
 
-- `WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED` creates a floating window.
-- Direct2D draws the capsule background, thin border, and 5 volume bars.
-- DirectWrite draws status text, using DIP for measurement and layout.
+- `WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE` creates a non-activating floating window; `WS_EX_TRANSPARENT` keeps non-interactive recording/status capsules click-through and is removed only while an actionable recovery pill is displayed (`WM_MOUSEACTIVATE` returns `MA_NOACTIVATE` so clicking never steals focus from the target application).
+- Direct2D draws the capsule background, thin border, 5 volume bars, and (in actionable recovery mode) a two-row status + ellipsized transcript preview alongside a concentric right pill button (`Copy` / `Retry`).
+- DirectWrite draws status, preview, and button text using DIP measurement, layout, and `CreateEllipsisTrimmingSign` truncation.
+- Hovering over an actionable HUD pauses the auto-hide timer (with a 30 s safety cap) via `TrackMouseEvent(TME_LEAVE)` and resumes hiding shortly after the cursor leaves; right-clicking dismisses the actionable HUD immediately.
 - Win32 window size uses the current window DPI to convert DIP to physical pixels, avoiding text clipping on high DPI.
 - The recording callback calculates PCM RMS for each audio buffer, normalizes it, and drives the volume bars.
 - Volume bars use attack/release smoothing, redrawn via a ~33ms timer during recording.

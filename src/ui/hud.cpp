@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <windowsx.h>
 #include <ShellScalingApi.h>  // GetDpiForMonitor, MDT_EFFECTIVE_DPI
 
 #pragma comment(lib, "d2d1.lib")
@@ -31,6 +32,11 @@ static ID2D1LinearGradientBrush* g_hudBarGradientIdle = nullptr;
 static ID2D1GradientStopCollection* g_hudBarGradientStopsRec = nullptr;
 static ID2D1GradientStopCollection* g_hudBarGradientStopsIdle = nullptr;
 static IDWriteTextFormat* g_hudTextFormat = nullptr;
+static IDWriteTextFormat* g_hudStatusTextFormat = nullptr;
+static IDWriteTextFormat* g_hudPreviewTextFormat = nullptr;
+static IDWriteTextFormat* g_hudButtonTextFormat = nullptr;
+static IDWriteInlineObject* g_hudStatusEllipsis = nullptr;
+static IDWriteInlineObject* g_hudPreviewEllipsis = nullptr;
 
 void SetHudRecording(bool recording) {
     g_recording.store(recording);
@@ -48,6 +54,104 @@ float g_hudMaxWidthDip = 0.0f;
 float g_hudMaxScreenWidthFraction = 0.0f;
 int g_hudMaxLines = 0;
 int g_hudFixedLines = 0;
+
+HudActionSpec g_hudAction;
+HudActionLayout g_hudActionLayout;
+bool g_hudHovered = false;
+bool g_hudTrackingLeave = false;
+HudHitTarget g_hudHoverTarget = HudHitTarget::None;
+HudHitTarget g_hudPressedTarget = HudHitTarget::None;
+
+void SetHudInteractive(HWND hwnd, bool interactive) {
+    if (!hwnd) return;
+    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    LONG_PTR desired = exStyle | WS_EX_NOACTIVATE;
+    if (interactive) {
+        desired &= ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+    } else {
+        desired |= WS_EX_TRANSPARENT;
+    }
+    if (desired != exStyle) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
+void ResetHudActionState(HWND hwnd) {
+    if (hwnd && GetCapture() == hwnd) {
+        ReleaseCapture();
+    }
+    g_hudAction = {};
+    g_hudActionLayout = {};
+    g_hudHovered = false;
+    g_hudTrackingLeave = false;
+    g_hudHoverTarget = HudHitTarget::None;
+    g_hudPressedTarget = HudHitTarget::None;
+}
+
+DWRITE_TEXT_METRICS MeasureTextWithFormat(IDWriteTextFormat* format,
+                                          const std::wstring& text,
+                                          float maxWidth,
+                                          DWRITE_WORD_WRAPPING wrapping) {
+    DWRITE_TEXT_METRICS metrics = {};
+    if (!g_dwriteFactory || !format || text.empty()) return metrics;
+
+    IDWriteTextLayout* layout = nullptr;
+    const HRESULT hr = g_dwriteFactory->CreateTextLayout(
+        text.c_str(),
+        static_cast<UINT32>(text.size()),
+        format,
+        maxWidth,
+        1000.0f,
+        &layout);
+    if (FAILED(hr) || !layout) return metrics;
+
+    layout->SetWordWrapping(wrapping);
+    layout->GetMetrics(&metrics);
+    layout->Release();
+    return metrics;
+}
+
+D2D1_RECT_F ToD2DRect(const HudRectDip& r) noexcept {
+    return D2D1::RectF(r.left, r.top, r.right, r.bottom);
+}
+
+bool EnsureHudWindowCreated(float scale) {
+    if (g_hudWindow) return true;
+    const int initW = DipToPx(kHudMinWidthDip, scale);
+    const int initH = DipToPx(kHudMinHeightDip, scale);
+    g_hudWindow = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        kHudClass,
+        kAppName,
+        WS_POPUP,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        initW,
+        initH,
+        nullptr,
+        nullptr,
+        g_instance,
+        nullptr);
+    if (!g_hudWindow) return false;
+    SetLayeredWindowAttributes(g_hudWindow, 0, 242, LWA_ALPHA);
+    return true;
+}
+
+void ConfigureEllipsisFormat(IDWriteTextFormat* format, IDWriteInlineObject** ellipsisOut) {
+    if (!g_dwriteFactory || !format || !ellipsisOut) return;
+    if (!*ellipsisOut) {
+        g_dwriteFactory->CreateEllipsisTrimmingSign(format, ellipsisOut);
+    }
+    DWRITE_TRIMMING trimming = {};
+    trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+    format->SetTrimming(&trimming, *ellipsisOut);
+}
+} // namespace
+
+HudActionKind CurrentHudActionKind() {
+    return g_hudAction.kind;
 }
 
 // Return DPI scale for a specific monitor (not tied to a window).
@@ -82,23 +186,7 @@ float CurrentHudLevel() {
 }
 
 DWRITE_TEXT_METRICS MeasureHudText(const std::wstring& text, float maxWidth, DWRITE_WORD_WRAPPING wrapping) {
-    DWRITE_TEXT_METRICS metrics = {};
-    if (!g_dwriteFactory || !g_hudTextFormat || text.empty()) return metrics;
-
-    IDWriteTextLayout* layout = nullptr;
-    const HRESULT hr = g_dwriteFactory->CreateTextLayout(
-        text.c_str(),
-        static_cast<UINT32>(text.size()),
-        g_hudTextFormat,
-        maxWidth,
-        1000.0f,
-        &layout);
-    if (FAILED(hr) || !layout) return metrics;
-
-    layout->SetWordWrapping(wrapping);
-    layout->GetMetrics(&metrics);
-    layout->Release();
-    return metrics;
+    return MeasureTextWithFormat(g_hudTextFormat, text, maxWidth, wrapping);
 }
 
 static float ConstrainedHudMaxWidthDip(const RECT& workArea,
@@ -187,7 +275,30 @@ void PositionHud(HWND hwnd) {
     MONITORINFO mi = { sizeof(mi) };
     GetMonitorInfoW(monitor, &mi);
     const float scale = DpiScaleForMonitor(monitor);
-    const HudSize hud = IdealHudSize(g_hudText, mi.rcWork, scale);
+
+    HudSize hud;
+    if (g_hudAction.kind != HudActionKind::None) {
+        const float workWidthDip = static_cast<float>(std::max(1L, mi.rcWork.right - mi.rcWork.left)) / scale;
+        const auto statusMetrics = MeasureTextWithFormat(
+            g_hudStatusTextFormat ? g_hudStatusTextFormat : g_hudTextFormat,
+            g_hudAction.statusText, 4096.0f, DWRITE_WORD_WRAPPING_NO_WRAP);
+        const auto previewMetrics = MeasureTextWithFormat(
+            g_hudPreviewTextFormat ? g_hudPreviewTextFormat : g_hudTextFormat,
+            g_hudAction.previewText, 4096.0f, DWRITE_WORD_WRAPPING_NO_WRAP);
+        const auto buttonMetrics = MeasureTextWithFormat(
+            g_hudButtonTextFormat ? g_hudButtonTextFormat : g_hudTextFormat,
+            g_hudAction.buttonText, 1024.0f, DWRITE_WORD_WRAPPING_NO_WRAP);
+        g_hudActionLayout = ComputeHudActionLayout(
+            workWidthDip,
+            statusMetrics.widthIncludingTrailingWhitespace,
+            previewMetrics.widthIncludingTrailingWhitespace,
+            buttonMetrics.widthIncludingTrailingWhitespace,
+            !g_hudAction.previewText.empty());
+        hud = { g_hudActionLayout.widthDip, g_hudActionLayout.heightDip };
+    } else {
+        hud = IdealHudSize(g_hudText, mi.rcWork, scale);
+    }
+
     const int width = DipToPx(hud.widthDip, scale);
     const int height = DipToPx(hud.heightDip, scale);
     const int bottomMargin = DipToPx(kHudBottomMarginDip, scale);
@@ -212,35 +323,19 @@ static void ShowHudInternal(const std::wstring& text,
                             float maxScreenWidthFraction,
                             int maxLines,
                             int fixedLines) {
+    ResetHudActionState(g_hudWindow);
     g_hudMaxWidthDip = maxWidthDip;
     g_hudMaxScreenWidthFraction = maxScreenWidthFraction;
     g_hudMaxLines = maxLines;
     g_hudFixedLines = fixedLines;
     g_hudText = text;
     if (!g_hudWindow) {
-        // Compute initial size from the cursor's current monitor DPI.
         POINT pt;
         GetCursorPos(&pt);
         HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        const float scale = DpiScaleForMonitor(monitor);
-        const int initW = DipToPx(kHudMinWidthDip, scale);
-        const int initH = DipToPx(kHudMinHeightDip, scale);
-
-        g_hudWindow = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-            kHudClass,
-            kAppName,
-            WS_POPUP,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            initW,
-            initH,
-            nullptr,
-            nullptr,
-            g_instance,
-            nullptr);
-        SetLayeredWindowAttributes(g_hudWindow, 0, 242, LWA_ALPHA);
+        if (!EnsureHudWindowCreated(DpiScaleForMonitor(monitor))) return;
     }
+    SetHudInteractive(g_hudWindow, false);
     PositionHud(g_hudWindow);
     if (g_recording) {
         SetTimer(g_hudWindow, kHudAnimationTimer, 33, nullptr);
@@ -262,6 +357,35 @@ void ShowHudConstrained(const std::wstring& text,
     ShowHudInternal(text, maxWidthDip, maxScreenWidthFraction, maxLines, fixedLines);
 }
 
+void ShowHudAction(const HudActionSpec& spec) {
+    if (g_recording.load()) return;
+    if (spec.kind == HudActionKind::None) {
+        ShowHud(spec.statusText);
+        return;
+    }
+    if (!g_hudWindow) {
+        POINT pt;
+        GetCursorPos(&pt);
+        HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if (!EnsureHudWindowCreated(DpiScaleForMonitor(monitor))) return;
+    }
+
+    ResetHudActionState(g_hudWindow);
+    g_hudAction = spec;
+    g_hudAction.statusText = SanitizeHudPreviewText(spec.statusText, 120);
+    g_hudAction.previewText = SanitizeHudPreviewText(spec.previewText);
+    g_hudText = g_hudAction.previewText.empty() ? g_hudAction.statusText : g_hudAction.previewText;
+    SetHudInteractive(g_hudWindow, true);
+    PositionHud(g_hudWindow);
+    KillTimer(g_hudWindow, kHudAnimationTimer);
+    if (g_hudAction.autoHideMs > 0) {
+        SetTimer(g_hudWindow, kHudHideTimer, g_hudAction.autoHideMs, nullptr);
+    } else {
+        KillTimer(g_hudWindow, kHudHideTimer);
+    }
+    InvalidateRect(g_hudWindow, nullptr, TRUE);
+}
+
 void StartHudRecordingAnimation() {
     g_hudSmoothedLevel = 0.0f;
     if (!g_hudWindow || !g_recording.load()) return;
@@ -272,6 +396,9 @@ void StartHudRecordingAnimation() {
 void HideHud() {
     if (g_hudWindow) {
         KillTimer(g_hudWindow, kHudAnimationTimer);
+        KillTimer(g_hudWindow, kHudHideTimer);
+        ResetHudActionState(g_hudWindow);
+        SetHudInteractive(g_hudWindow, false);
         ShowWindow(g_hudWindow, SW_HIDE);
     }
 }
@@ -309,6 +436,53 @@ void CreateUiResources() {
             g_hudTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
     }
+    if (g_dwriteFactory && !g_hudStatusTextFormat) {
+        if (SUCCEEDED(g_dwriteFactory->CreateTextFormat(
+                L"Segoe UI",
+                nullptr,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                12.0f,
+                L"",
+                &g_hudStatusTextFormat))) {
+            g_hudStatusTextFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            g_hudStatusTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            g_hudStatusTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            ConfigureEllipsisFormat(g_hudStatusTextFormat, &g_hudStatusEllipsis);
+        }
+    }
+    if (g_dwriteFactory && !g_hudPreviewTextFormat) {
+        if (SUCCEEDED(g_dwriteFactory->CreateTextFormat(
+                L"Segoe UI",
+                nullptr,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                14.5f,
+                L"",
+                &g_hudPreviewTextFormat))) {
+            g_hudPreviewTextFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            g_hudPreviewTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            g_hudPreviewTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            ConfigureEllipsisFormat(g_hudPreviewTextFormat, &g_hudPreviewEllipsis);
+        }
+    }
+    if (g_dwriteFactory && !g_hudButtonTextFormat) {
+        if (SUCCEEDED(g_dwriteFactory->CreateTextFormat(
+                L"Segoe UI",
+                nullptr,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                13.5f,
+                L"",
+                &g_hudButtonTextFormat))) {
+            g_hudButtonTextFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            g_hudButtonTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            g_hudButtonTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+    }
 }
 
 void DeleteUiResources() {
@@ -318,6 +492,11 @@ void DeleteUiResources() {
     SafeRelease(g_hudBarGradientStopsRec);
     SafeRelease(g_hudBarGradientStopsIdle);
     SafeRelease(g_hudRenderTarget);
+    SafeRelease(g_hudStatusEllipsis);
+    SafeRelease(g_hudPreviewEllipsis);
+    SafeRelease(g_hudStatusTextFormat);
+    SafeRelease(g_hudPreviewTextFormat);
+    SafeRelease(g_hudButtonTextFormat);
     SafeRelease(g_hudTextFormat);
     SafeRelease(g_dwriteFactory);
     SafeRelease(g_d2dFactory);
@@ -421,7 +600,10 @@ void DrawHudDirect2D(HWND hwnd) {
 
     g_hudBrush->SetColor(bgColor);
     g_hudRenderTarget->FillRoundedRectangle(capsule, g_hudBrush);
-    g_hudBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f));
+    const float borderAlpha = (g_hudAction.kind != HudActionKind::None)
+        ? (g_hudHovered ? 0.24f : 0.15f)
+        : 0.11f;
+    g_hudBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, borderAlpha));
     g_hudRenderTarget->DrawRoundedRectangle(capsule, g_hudBrush, 1.0f);
 
     const float level = g_recording ? CurrentHudLevel() : 0.18f;
@@ -460,19 +642,99 @@ void DrawHudDirect2D(HWND hwnd) {
         g_hudRenderTarget->FillRoundedRectangle(bar, brush);
     }
 
-    g_hudBrush->SetColor(g_hudIsRefining
-        ? D2D1::ColorF(0.6f, 0.6f, 0.6f, 0.96f)
-        : D2D1::ColorF(0.965f, 0.975f, 0.99f, 0.96f));
-    const float textX = kHudLeftPad + kHudWaveWidth + kHudGap;
-    const D2D1_RECT_F textRect = D2D1::RectF(textX, 0.0f, width - kHudRightPad, height);
-    g_hudRenderTarget->DrawTextW(
-        g_hudText.c_str(),
-        static_cast<UINT32>(g_hudText.size()),
-        g_hudTextFormat,
-        textRect,
-        g_hudBrush,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        DWRITE_MEASURING_MODE_NATURAL);
+    if (g_hudAction.kind != HudActionKind::None) {
+        const bool isRetry = g_hudAction.kind == HudActionKind::RetryAsr;
+        const D2D1_COLOR_F statusColor = isRetry
+            ? D2D1::ColorF(1.0f, 0.56f, 0.45f, 0.96f)
+            : D2D1::ColorF(0.98f, 0.78f, 0.34f, 0.96f);
+        g_hudBrush->SetColor(statusColor);
+        g_hudRenderTarget->DrawTextW(
+            g_hudAction.statusText.c_str(),
+            static_cast<UINT32>(g_hudAction.statusText.size()),
+            g_hudStatusTextFormat ? g_hudStatusTextFormat : g_hudTextFormat,
+            ToD2DRect(g_hudActionLayout.statusRect),
+            g_hudBrush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL);
+
+        if (!g_hudAction.previewText.empty()) {
+            g_hudBrush->SetColor(D2D1::ColorF(0.965f, 0.975f, 0.99f, 0.98f));
+            g_hudRenderTarget->DrawTextW(
+                g_hudAction.previewText.c_str(),
+                static_cast<UINT32>(g_hudAction.previewText.size()),
+                g_hudPreviewTextFormat ? g_hudPreviewTextFormat : g_hudTextFormat,
+                ToD2DRect(g_hudActionLayout.previewRect),
+                g_hudBrush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL);
+        }
+
+        const D2D1_RECT_F btnRect = ToD2DRect(g_hudActionLayout.buttonRect);
+        const float btnRadius = g_hudActionLayout.buttonRect.Height() * 0.5f;
+        const D2D1_ROUNDED_RECT btnPill = D2D1::RoundedRect(btnRect, btnRadius, btnRadius);
+        const bool btnPressed = (g_hudPressedTarget == HudHitTarget::Button) ||
+            (g_hudPressedTarget == HudHitTarget::Body && g_hudAction.clickBodyTriggersAction);
+        const bool btnHovered = (g_hudHoverTarget == HudHitTarget::Button);
+        const bool bodyHovered = (g_hudHoverTarget == HudHitTarget::Body && g_hudAction.clickBodyTriggersAction);
+
+        D2D1_COLOR_F btnFill;
+        D2D1_COLOR_F btnBorder;
+        if (isRetry) {
+            if (btnPressed) {
+                btnFill = D2D1::ColorF(0.98f, 0.57f, 0.24f, 0.52f);
+                btnBorder = D2D1::ColorF(1.0f, 0.85f, 0.65f, 0.96f);
+            } else if (btnHovered) {
+                btnFill = D2D1::ColorF(0.98f, 0.57f, 0.24f, 0.38f);
+                btnBorder = D2D1::ColorF(1.0f, 0.78f, 0.52f, 0.88f);
+            } else {
+                btnFill = D2D1::ColorF(0.98f, 0.57f, 0.24f, 0.20f);
+                btnBorder = D2D1::ColorF(0.99f, 0.70f, 0.42f, 0.54f);
+            }
+        } else {
+            if (btnPressed) {
+                btnFill = D2D1::ColorF(0.22f, 0.74f, 0.97f, 0.50f);
+                btnBorder = D2D1::ColorF(0.65f, 0.95f, 1.0f, 0.96f);
+            } else if (btnHovered) {
+                btnFill = D2D1::ColorF(0.22f, 0.74f, 0.97f, 0.36f);
+                btnBorder = D2D1::ColorF(0.49f, 0.91f, 1.0f, 0.88f);
+            } else if (bodyHovered) {
+                btnFill = D2D1::ColorF(0.22f, 0.74f, 0.97f, 0.26f);
+                btnBorder = D2D1::ColorF(0.36f, 0.88f, 1.0f, 0.66f);
+            } else {
+                btnFill = D2D1::ColorF(0.22f, 0.74f, 0.97f, 0.18f);
+                btnBorder = D2D1::ColorF(0.36f, 0.88f, 1.0f, 0.48f);
+            }
+        }
+
+        g_hudBrush->SetColor(btnFill);
+        g_hudRenderTarget->FillRoundedRectangle(btnPill, g_hudBrush);
+        g_hudBrush->SetColor(btnBorder);
+        g_hudRenderTarget->DrawRoundedRectangle(btnPill, g_hudBrush, 1.0f);
+
+        g_hudBrush->SetColor(D2D1::ColorF(0.97f, 0.98f, 1.0f, 0.98f));
+        g_hudRenderTarget->DrawTextW(
+            g_hudAction.buttonText.c_str(),
+            static_cast<UINT32>(g_hudAction.buttonText.size()),
+            g_hudButtonTextFormat ? g_hudButtonTextFormat : g_hudTextFormat,
+            btnRect,
+            g_hudBrush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL);
+    } else {
+        g_hudBrush->SetColor(g_hudIsRefining
+            ? D2D1::ColorF(0.6f, 0.6f, 0.6f, 0.96f)
+            : D2D1::ColorF(0.965f, 0.975f, 0.99f, 0.96f));
+        const float textX = kHudLeftPad + kHudWaveWidth + kHudGap;
+        const D2D1_RECT_F textRect = D2D1::RectF(textX, 0.0f, width - kHudRightPad, height);
+        g_hudRenderTarget->DrawTextW(
+            g_hudText.c_str(),
+            static_cast<UINT32>(g_hudText.size()),
+            g_hudTextFormat,
+            textRect,
+            g_hudBrush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL);
+    }
 
     const HRESULT hr = g_hudRenderTarget->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
@@ -488,6 +750,129 @@ void DrawHudDirect2D(HWND hwnd) {
 
 LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT && g_hudAction.kind != HudActionKind::None) {
+            POINT pt;
+            if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt)) {
+                const float scale = DpiScaleForWindow(hwnd);
+                const HudHitTarget target = HitTestHudAction(
+                    g_hudActionLayout,
+                    g_hudAction.clickBodyTriggersAction,
+                    static_cast<float>(pt.x) / scale,
+                    static_cast<float>(pt.y) / scale);
+                SetCursor(LoadCursorW(nullptr, target != HudHitTarget::None ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    case WM_MOUSEMOVE: {
+        if (g_hudAction.kind == HudActionKind::None) return 0;
+        if (!g_hudTrackingLeave) {
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+            if (TrackMouseEvent(&tme)) {
+                g_hudTrackingLeave = true;
+            }
+        }
+        bool needsRepaint = false;
+        if (!g_hudHovered) {
+            g_hudHovered = true;
+            SetTimer(hwnd, kHudHideTimer, kHudHoverMaxHoldMs, nullptr);
+            needsRepaint = true;
+        }
+        const float scale = DpiScaleForWindow(hwnd);
+        const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+        const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+        const HudHitTarget target = HitTestHudAction(
+            g_hudActionLayout, g_hudAction.clickBodyTriggersAction, xDip, yDip);
+        if (target != g_hudHoverTarget) {
+            g_hudHoverTarget = target;
+            needsRepaint = true;
+        }
+        if (needsRepaint) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE: {
+        g_hudTrackingLeave = false;
+        const bool wasHovered = g_hudHovered || g_hudHoverTarget != HudHitTarget::None;
+        g_hudHovered = false;
+        g_hudHoverTarget = HudHitTarget::None;
+        if (g_hudAction.kind != HudActionKind::None && !g_recording.load() &&
+            g_hudPressedTarget == HudHitTarget::None) {
+            SetTimer(hwnd, kHudHideTimer, kHudHoverLeaveHideMs, nullptr);
+        }
+        if (wasHovered) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        if (g_hudAction.kind == HudActionKind::None) return 0;
+        const float scale = DpiScaleForWindow(hwnd);
+        const float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+        const float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+        const HudHitTarget target = HitTestHudAction(
+            g_hudActionLayout, g_hudAction.clickBodyTriggersAction, xDip, yDip);
+        if (target != HudHitTarget::None) {
+            g_hudPressedTarget = target;
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (g_hudPressedTarget == HudHitTarget::None) return 0;
+        const HudHitTarget pressed = g_hudPressedTarget;
+        g_hudPressedTarget = HudHitTarget::None;
+        if (GetCapture() == hwnd) {
+            ReleaseCapture();
+        }
+        const int xPx = GET_X_LPARAM(lParam);
+        const int yPx = GET_Y_LPARAM(lParam);
+        const float scale = DpiScaleForWindow(hwnd);
+        const HudHitTarget released = HitTestHudAction(
+            g_hudActionLayout,
+            g_hudAction.clickBodyTriggersAction,
+            static_cast<float>(xPx) / scale,
+            static_cast<float>(yPx) / scale);
+        const bool trigger = (g_hudAction.kind != HudActionKind::None) &&
+            ShouldTriggerHudActionOnRelease(pressed, released, g_hudAction.clickBodyTriggersAction);
+        const UINT commandId = g_hudAction.commandId;
+        if (trigger && commandId != 0 && g_mainWindow && IsWindow(g_mainWindow)) {
+            SendMessageW(g_mainWindow, WM_COMMAND, MAKEWPARAM(commandId, 0), 0);
+            return 0;
+        }
+        RECT clientRc = {};
+        GetClientRect(hwnd, &clientRc);
+        const POINT pt = { xPx, yPx };
+        if (!PtInRect(&clientRc, pt)) {
+            g_hudHovered = false;
+            g_hudTrackingLeave = false;
+            g_hudHoverTarget = HudHitTarget::None;
+            if (g_hudAction.kind != HudActionKind::None && !g_recording.load()) {
+                SetTimer(hwnd, kHudHideTimer, kHudHoverLeaveHideMs, nullptr);
+            }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (g_hudPressedTarget != HudHitTarget::None) {
+            g_hudPressedTarget = HudHitTarget::None;
+            if (!g_hudHovered && g_hudAction.kind != HudActionKind::None && !g_recording.load()) {
+                SetTimer(hwnd, kHudHideTimer, kHudHoverLeaveHideMs, nullptr);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_RBUTTONUP:
+        if (g_hudAction.kind != HudActionKind::None) {
+            HideHud();
+        }
+        return 0;
     case WM_TIMER:
         if (wParam == kHudAnimationTimer) {
             if (!g_recording.load()) {

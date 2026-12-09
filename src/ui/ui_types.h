@@ -17,6 +17,30 @@ constexpr float kHudGap = 14.0f;
 constexpr float kHudRightPad = 22.0f;
 constexpr float kHudTextSlack = 18.0f;
 
+// Actionable HUD layout constants (all in DIP; concentric right pill geometry:
+// capsule radius = 32 DIP, button radius = 17 DIP, uniform 15 DIP margin).
+constexpr float kHudActionHeightDip = 64.0f;
+constexpr float kHudActionMaxWidthDip = 760.0f;
+constexpr float kHudActionMaxScreenFraction = 0.68f;
+constexpr float kHudActionButtonHeightDip = 34.0f;
+constexpr float kHudActionButtonMinWidthDip = 68.0f;
+constexpr float kHudActionButtonPadXDip = 16.0f;
+constexpr float kHudActionButtonGapDip = 14.0f;
+constexpr float kHudActionRightPadDip = 15.0f;
+constexpr float kHudActionTextMinWidthDip = 120.0f;
+constexpr float kHudActionStatusTopDip = 10.0f;
+constexpr float kHudActionStatusHeightDip = 18.0f;
+constexpr float kHudActionPreviewTopDip = 29.0f;
+constexpr float kHudActionPreviewHeightDip = 25.0f;
+
+// Actionable HUD timers (ms).
+constexpr UINT kHudUnconfirmedAutoHideMs = 3500;
+constexpr UINT kHudActionCopyAutoHideMs = 5000;
+constexpr UINT kHudActionRetryAutoHideMs = 5500;
+constexpr UINT kHudHoverLeaveHideMs = 1200;
+constexpr UINT kHudHoverMaxHoldMs = 30000;
+constexpr UINT kHudCopiedToastMs = 1100;
+
 struct HudSize {
     float widthDip = kHudMinWidthDip;
     float heightDip = kHudMinHeightDip;

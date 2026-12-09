@@ -140,6 +140,33 @@ static bool CacheTranscriptForRecovery(const std::wstring& text,
     return true;
 }
 
+static HudActionSpec MakeCopyTranscriptHudAction(std::wstring statusText,
+                                                 std::wstring transcript,
+                                                 UINT autoHideMs) {
+    HudActionSpec spec;
+    spec.kind = HudActionKind::CopyTranscript;
+    spec.statusText = std::move(statusText);
+    spec.previewText = std::move(transcript);
+    spec.buttonText = ui_strings::UiText().hudActionCopy;
+    spec.autoHideMs = autoHideMs;
+    spec.clickBodyTriggersAction = true;
+    spec.commandId = ID_TRAY_COPY_LAST_TRANSCRIPT;
+    return spec;
+}
+
+static HudActionSpec MakeRetryAsrHudAction(std::wstring errorDetail) {
+    const auto& uiText = ui_strings::UiText();
+    HudActionSpec spec;
+    spec.kind = HudActionKind::RetryAsr;
+    spec.statusText = uiText.hudStatusAsrRetryAvailable;
+    spec.previewText = std::move(errorDetail);
+    spec.buttonText = uiText.hudActionRetry;
+    spec.autoHideMs = kHudActionRetryAutoHideMs;
+    spec.clickBodyTriggersAction = false;
+    spec.commandId = ID_TRAY_RETRY_LAST_ASR;
+    return spec;
+}
+
 static bool DeliverFinalTextToTarget(const std::wstring& text,
                                      const Config& resultConfig,
                                      const SelectionContext& selection,
@@ -217,9 +244,13 @@ static bool DeliverFinalTextToTarget(const std::wstring& text,
             input_context::SensitiveFocusAnswer(resultConfig.asrSensitiveProbe) !=
                 input_context::kSensitiveProbeSafe;
         if (warnUnverified) {
-            ShowHud(ui_strings::UiText().hudInputUnconfirmedUseTray);
+            ShowHudAction(MakeCopyTranscriptHudAction(
+                ui_strings::UiText().hudStatusInputUnconfirmed,
+                text,
+                kHudUnconfirmedAutoHideMs));
+        } else if (g_hudWindow) {
+            SetTimer(g_hudWindow, kHudHideTimer, 200, nullptr);
         }
-        if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, warnUnverified ? 2200 : 200, nullptr);
         asr_runtime_log::Write(
             "event=text_delivery attempt=%llu llm=%d rewrite=%d status=submitted backup=%d pending=%d",
             static_cast<unsigned long long>(attemptId),
@@ -325,11 +356,15 @@ static bool DeliverFinalTextToTarget(const std::wstring& text,
         }
     }
     if (s_lastDeliveryCanRecover && !outcome.copiedToClipboard && !outcome.clipboardCopyPending) {
-        hudMessage = ui_strings::Format(uiText.hudUseTrayTranscript, hudMessage);
-    }
-    ShowHud(hudMessage);
-    if (g_hudWindow) {
-        SetTimer(g_hudWindow, kHudHideTimer, hideMs, nullptr);
+        ShowHudAction(MakeCopyTranscriptHudAction(
+            ui_strings::Format(uiText.hudStatusClickToCopy, hudMessage),
+            text,
+            kHudActionCopyAutoHideMs));
+    } else {
+        ShowHud(hudMessage);
+        if (g_hudWindow) {
+            SetTimer(g_hudWindow, kHudHideTimer, hideMs, nullptr);
+        }
     }
     return false;
 }
@@ -568,18 +603,33 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (!read && static_cast<uint64_t>(lParam) == s_lastDeliveryAttemptId &&
                 !s_sessionLocked && !s_sessionDisconnected && !g_recording && !g_hudIsRefining) {
                 const auto& uiText = ui_strings::UiText();
-                ShowHud(s_lastDeliveryCanRecover ? uiText.hudInputUnconfirmedUseTray
-                                                 : uiText.hudTextInputFailed);
-                if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 2500, nullptr);
+                if (s_lastDeliveryCanRecover && !s_lastCopyableTranscript.empty()) {
+                    ShowHudAction(MakeCopyTranscriptHudAction(
+                        uiText.hudStatusInputUnconfirmed,
+                        s_lastCopyableTranscript,
+                        kHudActionCopyAutoHideMs));
+                } else {
+                    ShowHud(uiText.hudTextInputFailed);
+                    if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 2500, nullptr);
+                }
             }
         } else if (wParam == kClipboardFallbackCopied || wParam == kClipboardFallbackCancelled) {
             asr_runtime_log::Write("event=clipboard_fallback status=%s",
                                   wParam == kClipboardFallbackCopied ? "copied" : "clipboard_changed");
             if (!s_sessionLocked && !s_sessionDisconnected && !g_recording && !g_hudIsRefining) {
                 const auto& uiText = ui_strings::UiText();
-                ShowHud(wParam == kClipboardFallbackCopied ? uiText.hudCopiedLastTranscript
-                                                          : uiText.hudClipboardChangedUseTray);
-                if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 2500, nullptr);
+                if (wParam == kClipboardFallbackCopied) {
+                    ShowHud(uiText.hudCopiedLastTranscript);
+                    if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 2500, nullptr);
+                } else if (!s_lastCopyableTranscript.empty()) {
+                    ShowHudAction(MakeCopyTranscriptHudAction(
+                        uiText.hudStatusClipboardChanged,
+                        s_lastCopyableTranscript,
+                        kHudActionCopyAutoHideMs));
+                } else {
+                    ShowHud(uiText.hudClipboardChangedUseTray);
+                    if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 2500, nullptr);
+                }
             }
         }
         return 0;
@@ -754,16 +804,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         } else {
             g_hudIsRefining = false;
             const UINT retryRemainingMs = isError ? LastAsrRetryRemainingMs() : 0;
-            ShowHud(retryRemainingMs
-                ? ui_strings::Format(ui_strings::UiText().hudAsrRetryAvailable, text)
-                : text);
             if (retryRemainingMs) {
+                ShowHudAction(MakeRetryAsrHudAction(text));
                 SetTimer(hwnd, kAsrRetryExpiryTimer, retryRemainingMs, nullptr);
-            }
-            if (g_hudWindow) {
-                const bool isNoSpeech = (text == L"No speech detected");
-                UINT hideMs = retryRemainingMs ? 4200 : (isError ? 2200 : (isNoSpeech ? 1500 : 200));
-                SetTimer(g_hudWindow, kHudHideTimer, hideMs, nullptr);
+            } else {
+                ShowHud(text);
+                if (g_hudWindow) {
+                    const bool isNoSpeech = (text == L"No speech detected");
+                    const UINT hideMs = isError ? 2200 : (isNoSpeech ? 1500 : 200);
+                    SetTimer(g_hudWindow, kHudHideTimer, hideMs, nullptr);
+                }
             }
             if (!text.empty() && text != L"No speech detected" && !isError) {
                 VolcDebugLog("DeliverFinalText: starting (text=%u chars, selection_rewrite=%d)",
@@ -856,8 +906,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         const std::wstring text = result ? result->text : L"LLM failed";
         const bool isLlmError = (text == L"LLM failed" || text.rfind(L"LLM failed:", 0) == 0);
         g_hudIsRefining = false;
-        ShowHud(text);
         if (!text.empty() && !isLlmError) {
+            ShowHud(text);
             const bool hasSelectionRewrite = result &&
                 resultConfig.asrBackend == L"qwen_free" &&
                 resultConfig.qwenFreeRewriteEnabled &&
@@ -924,11 +974,22 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         } else {
             const std::wstring fallbackRaw =
                 (result && !result->rawAsrText.empty()) ? result->rawAsrText : GetLastRawAsrText();
-            (void)CacheTranscriptForRecovery(
+            const bool cached = CacheTranscriptForRecovery(
                 fallbackRaw, resultConfig,
                 result ? result->deliveryProbeAnswer : kDeliveryProbeNotRun);
-            if (g_hudWindow) {
-                SetTimer(g_hudWindow, kHudHideTimer, 2200, nullptr);
+            if (cached && !fallbackRaw.empty()) {
+                const auto& uiText = ui_strings::UiText();
+                const std::wstring_view reason =
+                    text.empty() ? std::wstring_view(uiText.hudTextInputFailed) : std::wstring_view(text);
+                ShowHudAction(MakeCopyTranscriptHudAction(
+                    ui_strings::Format(uiText.hudStatusClickToCopy, reason),
+                    fallbackRaw,
+                    kHudActionCopyAutoHideMs));
+            } else {
+                ShowHud(text);
+                if (g_hudWindow) {
+                    SetTimer(g_hudWindow, kHudHideTimer, 2200, nullptr);
+                }
             }
         }
         return 0;
@@ -944,6 +1005,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 SetTimer(hwnd, kAsrRetryExpiryTimer, remainingMs, nullptr);
             } else {
                 KillTimer(hwnd, kAsrRetryExpiryTimer);
+                if (CurrentHudActionKind() == HudActionKind::RetryAsr) {
+                    HideHud();
+                }
             }
             return 0;
         }
@@ -1074,9 +1138,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 ShowHud(ui_strings::UiText().hudAsrRetryRunning);
             } else {
                 const auto& text = ui_strings::UiText();
-                ShowHud(LastAsrRetryRemainingMs() ? text.hudAsrRetryStartFailed
-                                                  : text.hudAsrRetryExpired);
-                if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 2200, nullptr);
+                if (LastAsrRetryRemainingMs()) {
+                    ShowHudAction(MakeRetryAsrHudAction(text.hudAsrRetryStartFailed));
+                } else {
+                    ShowHud(text.hudAsrRetryExpired);
+                    if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 2200, nullptr);
+                }
             }
             if (const UINT remainingMs = LastAsrRetryRemainingMs()) {
                 SetTimer(hwnd, kAsrRetryExpiryTimer, remainingMs, nullptr);
@@ -1091,11 +1158,21 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     /*confirmedSensitiveAtStart=*/false,
                     nullptr,
                     /*checkCurrentFocusPassword=*/false);
-                ShowHud(copyStatus == ClipboardCopyStatus::Pending ? uiText.hudClipboardCopyPending
-                    : (copyStatus == ClipboardCopyStatus::Copied ? uiText.hudCopiedLastTranscript
-                                                                : uiText.hudClipboardCopyFailed));
-                if (g_hudWindow) {
-                    SetTimer(g_hudWindow, kHudHideTimer, 2200, nullptr);
+                if (copyStatus == ClipboardCopyStatus::Copied) {
+                    ShowHud(uiText.hudCopiedToast);
+                    if (g_hudWindow) {
+                        SetTimer(g_hudWindow, kHudHideTimer, kHudCopiedToastMs, nullptr);
+                    }
+                } else if (copyStatus == ClipboardCopyStatus::Pending) {
+                    ShowHud(uiText.hudClipboardCopyPending);
+                    if (g_hudWindow) {
+                        SetTimer(g_hudWindow, kHudHideTimer, 2200, nullptr);
+                    }
+                } else {
+                    ShowHudAction(MakeCopyTranscriptHudAction(
+                        ui_strings::Format(uiText.hudStatusClickToCopy, uiText.hudClipboardCopyFailed),
+                        s_lastCopyableTranscript,
+                        kHudActionCopyAutoHideMs));
                 }
             }
             return 0;

@@ -8,6 +8,7 @@
 #include <dwrite.h>
 #include <string>
 
+#include "hud_action.h"
 #include "ui_types.h"
 
 extern HWND g_hudWindow;
@@ -16,6 +17,7 @@ extern bool g_hudIsRefining;
 
 void SetHudRecording(bool recording);
 bool IsHudRecording();
+HudActionKind CurrentHudActionKind();
 
 
 void AddTrayIcon(HWND hwnd);
@@ -33,6 +35,7 @@ void ShowHudConstrained(const std::wstring& text,
                         float maxScreenWidthFraction,
                         int maxLines,
                         int fixedLines = 0);
+void ShowHudAction(const HudActionSpec& spec);
 void StartHudRecordingAnimation();
 void HideHud();
 HFONT MakeFont(int pointSize, int weight);
