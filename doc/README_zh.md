@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  当前版本：<code>v0.13.4</code> &nbsp;|&nbsp; 🇬🇧 <a href="../README.md">English</a>
+  当前版本：<code>v0.13.5</code> &nbsp;|&nbsp; 🇬🇧 <a href="../README.md">English</a>
 </p>
 
 https://github.com/user-attachments/assets/36243dc2-cfc8-41fb-b0cf-6e558f02cd5e
@@ -91,7 +91,8 @@ https://github.com/user-attachments/assets/36243dc2-cfc8-41fb-b0cf-6e558f02cd5e
 - `Browser integration` — 用 `Pair / Refresh` 准备配对，加载 2.0 配套扩展，点击扩展图标并选择 `Pair with VoxType`，每个浏览器配置只需配对一次。日常连接改走经过认证的本机 WebSocket，仅保留一个 VoxType 常驻进程；短暂配对 host 自动退出。Chrome/Edge 分别显示已连接、已配对离线或未配对；`Unpair all` 撤销凭据。[安装与回滚指南](../extensions/browser-bridge/README.md)。本轮已实测 Chrome，Edge 与多配置仍待验收。
 - `Hold hotkey` — 点击输入框后按快捷键录入
   - `Esc` 取消本次录入，`Backspace/Delete` 清空快捷键
-  - 默认 CapsLock：短按切换大小写，长按 300ms 触发语音输入
+  - 默认 CapsLock：短按切换大小写，长按（默认 200ms）触发语音输入
+  - `Long-press ms` — 热键框右侧的 CapsLock 长按阈值（毫秒，默认 `200`，钳制 `50`–`2000`）；更短的按键仍按短按切换大小写
   - Settings 打开期间录音热键保持可用（可直接按住现场试听）；仅当本输入框持有焦点时监听器才挂起
 - `Partial result` — 说话期间的实时打字机预览，对全部流式后端（Local / 千问 / 火山 / 豆包 IME / 千问 IME 免 Key）统一生效
 - **快速粘贴 + 剪贴板历史**（默认勾选）。勾选后，走剪贴板的转写可进入 Win+V。取消勾选后，VoxType 将粘贴用的文本排除在 Windows 剪贴板历史之外，并在支持保护模式的窗口中恢复原剪贴板。
@@ -262,6 +263,8 @@ CHANGELOG.md        — 版本变更记录
 详见 [CHANGELOG_zh.md](CHANGELOG_zh.md)
 
 **最近更新：**
+
+- **v0.13.5** — CapsLock 长按阈值改为配置项（默认 200ms），并修复松键抢先于判定定时器时已达阈值的按键被误判为短按
 
 - **v0.13.3** — 支持 scrcpy 剪贴板保护粘贴，恢复 Codex 桌面端输入框取字，新增短时录音重试、本地试录和键盘编辑后读回
 - **v0.13.1** — 新增注入前目标就绪校验与停录窗口锚点防误投（`copy_to_clipboard_on_failure`、`clipboard_fallback_on_window_switch`），在焦点丢失、切换窗口或目标不可编辑/提权拦截时自动将非敏感文本保留到剪贴板并提示，新增托盘菜单「复制上次识别文本」，并修复 LLM HUD 提示被 200ms 定时器覆盖的问题

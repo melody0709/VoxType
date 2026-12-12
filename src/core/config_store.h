@@ -46,6 +46,14 @@ inline constexpr wchar_t kSpaceReplace[] = L"space_replace";
 inline constexpr wchar_t kRemoveTrailing[] = L"remove_trailing";
 } // namespace voice_text_mode
 
+// CapsLock 长按判定阈值（毫秒）的默认值与合法区间。判定在 src/ui/hotkey.cpp，
+// 控件在 src/ui/tabs/tab_general.cpp；两端都只读这里的常量。
+namespace caps_lock_press {
+inline constexpr int kDefaultLongPressMs = 200;
+inline constexpr int kMinLongPressMs = 50;
+inline constexpr int kMaxLongPressMs = 2000;
+} // namespace caps_lock_press
+
 struct Config {
     int configVersion = 0;
     std::wstring modelId = L"firered_ctc";
@@ -66,6 +74,9 @@ struct Config {
     std::wstring voicePunctMode = L"keep_all";
     bool voiceSpacingEnabled = false;
     std::wstring hotkey = L"CapsLock";
+    // CapsLock 长按判定阈值（毫秒）：按住达到该时长即开始录音，更短的按键仍按
+    // CapsLock 短按处理（补发一次切换）。仅在热键为 CapsLock 时有意义。
+    int capsLockLongPressMs = caps_lock_press::kDefaultLongPressMs;
     // Settings 界面语言（auto / en / zh）；只影响 UI 文案，与各引擎的识别语言无关。
     std::wstring uiLanguage = L"auto";
     bool enableLlm = false;

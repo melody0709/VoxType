@@ -81,6 +81,13 @@ constexpr int GeneralShortcutLabelOffsetY = 28;
 constexpr int GeneralShortcutHintOffsetY = 68;
 constexpr int GeneralStartupCheckInShortcutOffsetY = 104;
 constexpr int GeneralStartupCheckInShortcutW = 430;
+// Hotkey field width (absolute design px from the tab's left edge, same column as
+// InputLeft). The CapsLock long-press threshold sits on the same row, to its right.
+constexpr int GeneralHotkeyEditW = 300;
+constexpr int GeneralLongPressLabelX = 500;
+constexpr int GeneralLongPressLabelW = 170;
+constexpr int GeneralLongPressEditX = 678;
+constexpr int GeneralLongPressEditW = 90;
 // 组内单行 hint 的宽度：组内可用宽 = GeneralGroupW − (ContentLeft − GeneralGroupX) = 788 − 12
 // = 776，取 770 让英文整句（~82 字符，96 DPI 约 450 px）还留余量；中文更短。
 constexpr int GeneralGroupHintW = 770;
@@ -569,3 +576,4 @@ constexpr int IDC_BROWSER_REGISTER_BRIDGE = 2256;
 constexpr int IDC_BROWSER_SETUP_GUIDE = 2257;
 constexpr int IDC_BROWSER_STATUS = 2258;
 constexpr int IDC_BROWSER_REVOKE = 2259;
+constexpr int IDC_CAPSLOCK_LONG_PRESS_MS = 2260;

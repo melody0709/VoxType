@@ -223,8 +223,9 @@ Normal hotkey behavior:
 `CapsLock` is a special default hotkey:
 
 - When physical `CapsLock` is pressed, it is intercepted first without immediately triggering system Caps Lock toggle.
-- Released within 300ms is considered a short press; the program sends a `CapsLock` event to let the system toggle normally.
-- Held for more than 300ms is considered a long press; recording starts; upon release, recording stops and the Caps Lock state before pressing is restored.
+- Released before the long-press threshold (`caps_lock_long_press_ms`, default 200 ms, clamped to 50–2000 ms) is considered a short press; the program sends a `CapsLock` event to let the system toggle normally.
+- Held for at least that threshold is considered a long press; recording starts; upon release, recording stops and the Caps Lock state before pressing is restored.
+- The verdict timer is a lowest-priority `WM_TIMER` on the UI thread, so KEYUP can beat it. The decision therefore uses the hold measured since KEYDOWN, and a verdict left over from an earlier press re-arms for the remaining time instead of activating the current press early.
 - The injected `CapsLock` event is allowed to pass through the hook to avoid recursive interception.
 
 ### Recording

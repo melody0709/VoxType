@@ -289,6 +289,25 @@ if (($startupCheckOffsetY + $checkHeight) -gt $shortcutHeight) {
 if (($contentLeft + $startupCheckWidth) -gt ($groupX + $groupWidth)) {
     throw 'Startup checkbox exceeds the merged Shortcut & Startup group width'
 }
+# The CapsLock long-press threshold shares the hotkey row: it must clear the hotkey
+# field, its label must clear its own edit box, and both must stay inside the group.
+$hotkeyEditW = Get-UiInt 'GeneralHotkeyEditW'
+$longPressLabelX = Get-UiInt 'GeneralLongPressLabelX'
+$longPressLabelW = Get-UiInt 'GeneralLongPressLabelW'
+$longPressEditX = Get-UiInt 'GeneralLongPressEditX'
+$longPressEditW = Get-UiInt 'GeneralLongPressEditW'
+if (($inputLeft + $hotkeyEditW) -gt $longPressLabelX) {
+    throw "CapsLock long-press label overlaps the hotkey field (field right $($inputLeft + $hotkeyEditW), label left $longPressLabelX)"
+}
+if (($longPressLabelX + $longPressLabelW) -gt $longPressEditX) {
+    throw 'CapsLock long-press label overlaps its edit box'
+}
+if (($longPressEditX + $longPressEditW) -gt ($groupX + $groupWidth)) {
+    throw 'CapsLock long-press edit box exceeds the merged Shortcut & Startup group width'
+}
+if (($shortcutRowOffsetY + $hotkeyEditH) -gt $shortcutHintOffsetY) {
+    throw "CapsLock long-press edit box overlaps the merged-group hint line (bottom $($shortcutRowOffsetY + $hotkeyEditH), hint top $shortcutHintOffsetY)"
+}
 # Both single-line group hints share one width constant; the English sentence is
 # the wide one, so pinning the box against the group right edge is the only
 # static defence available (rendered text width cannot be measured here).

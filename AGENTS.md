@@ -134,6 +134,7 @@ Windows 11  语音输入法工具：托盘常驻，按住快捷键录音松开�
 **元规则（重要）**：规则必须可证伪。凡是描述"当前实现"而非"外部行为"的条目，在对应 Milestone 收尾时逐条重审；**已与现实不符的规则是负资产**——它会让执行者建立错误的前置认知，比没有规则更糟。**禁止**把过期规则保留为"历史说明"或注释掉。
 
 - **【A】CapsLock 热键**：短按必须补发 `CapsLock` 保持系统切换，长按录音结束后必须恢复原 Caps Lock 状态。
+- **【A】CapsLock 长按判定必须按实测按住时长收口，不得只依赖 `WM_TIMER`**（2026-12-10 修复"灰区"后追加）：判定定时器是 UI 线程最低优先级消息，KEYUP 可能抢在它前面到达，而 `FinishCapsLockHotkeyPress()` 又会 `KillTimer`——此时若仍按"尚未激活"处理，就会把已按够阈值的按键判成短按（丢弃 pending capture + 补发 CapsLock，用户看到"按了没反应"）。阈值来自 `Config::capsLockLongPressMs`（默认 200，钳制 50–2000），读取统一走 `CapsLockLongPressThresholdMs()`（`src/ui/hotkey.cpp`），不得再写死常量；上一按遗留的判定消息只能按剩余时间重挂定时器，不得提前激活新一按。
 - **【A】被低层键盘钩子吞掉的热键不得靠 `GetAsyncKeyState` 判定释放**：CapsLock 等匹配事件由钩子返回非零阻断后，异步键状态并非可靠的物理松开证据。用它每 500ms 停录并清空热键状态会被仍按住的自动重复再次启动，造成 HUD 闪烁和重复上屏。正常 KEYUP 由钩子处理，录音时长由 60s 上限兜底；回归检查见 `tests/recording_watchdog_regression.ps1`。
 - **【A】HUD 与 Settings DPI 全局自适应不变量**：
   1. DirectWrite/Direct2D（HUD）使用 DIP 测量，`SetWindowPos` 使用物理像素，跨屏移动必须重新根据目标显示器 DPI 计算缩放。

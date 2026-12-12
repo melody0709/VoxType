@@ -65,7 +65,7 @@ inline bool SendToWindow(HWND target, UINT msg, WPARAM wParam, LPARAM lParam) {
 constexpr WPARAM kHotkeyRecordingStart = 1;
 constexpr WPARAM kHotkeyRecordingStop = 2;
 constexpr WPARAM kHotkeyCapsLockRecordingStop = 3;
-// CapsLock KEYDOWN starts capture immediately (300 ms long-press verdict is
+// CapsLock KEYDOWN starts capture immediately (the long-press verdict is
 // deferred); a short press discards the pending capture instead.
 constexpr WPARAM kHotkeyCaptureBegin = 4;
 constexpr WPARAM kHotkeyCaptureDiscard = 5;
@@ -87,7 +87,6 @@ constexpr UINT_PTR kLearningExpiryTimer = 13;
 constexpr UINT_PTR kMicrophoneTestTimer = 14;
 constexpr UINT kAsrManualRetryLifetimeMs = 30000;
 
-constexpr UINT kCapsLockLongPressMs = 300;
 // Key-up does not stop capture immediately; the short delay keeps the tail of
 // the utterance inside the capture window and lets a quick re-press continue
 // the same recording.

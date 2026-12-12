@@ -28,6 +28,7 @@ UI_TEXT(testOk, L"OK", L"成功")
 UI_TEXT(generalShortcutStartupGroupTitle, L"Shortcut && Startup", L"快捷键与启动")
 UI_TEXT(generalHoldHotkey, L"Hold hotkey", L"按住热键")
 UI_TEXT(generalShortcutHint, L"Click the field, then press a key combination. Esc cancels; Backspace/Delete clears.", L"点击输入框后按下要使用的按键组合；Esc 取消，Backspace/Delete 清除。")
+UI_TEXT(generalLongPressLabel, L"Long-press ms", L"长按阈值 ms")
 UI_TEXT(generalStartupCheck, L"Start VoxType when I sign in to Windows", L"登录 Windows 后自动启动 VoxType")
 
 // ---- tab_general.cpp：Input preview 组 --------------------------------------

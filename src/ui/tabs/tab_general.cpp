@@ -17,6 +17,7 @@
 #include <windowsx.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <format>
 
 namespace ui_tab {
@@ -140,7 +141,17 @@ void TabGeneral::CreateControls(HWND parent) {
 
     HWND control = CreateLabel(parent, S(UiStyle::ContentLeft), shortcutY + S(UiStyle::GeneralShortcutLabelOffsetY), S(UiStyle::LabelWidth), S(UiStyle::LabelH), text.generalHoldHotkey);
     AddGeneralControl(control);
-    AddGeneralControl(CreateHotkeyEdit(parent, IDC_HOTKEY, S(UiStyle::InputLeft), shortcutY + S(UiStyle::GeneralShortcutRowOffsetY), S(300), S(UiStyle::HotkeyEditH), CurrentConfiguredHotkey()));
+    AddGeneralControl(CreateHotkeyEdit(parent, IDC_HOTKEY, S(UiStyle::InputLeft), shortcutY + S(UiStyle::GeneralShortcutRowOffsetY), S(UiStyle::GeneralHotkeyEditW), S(UiStyle::HotkeyEditH), CurrentConfiguredHotkey()));
+    // Same row, right of the hotkey field: CapsLock long-press threshold (ms).
+    control = CreateLabel(parent, S(UiStyle::GeneralLongPressLabelX), shortcutY + S(UiStyle::GeneralShortcutLabelOffsetY),
+                          S(UiStyle::GeneralLongPressLabelW), S(UiStyle::LabelH), text.generalLongPressLabel);
+    AddGeneralControl(control);
+    HWND longPressEdit = CreateWindowExW(0, L"EDIT", nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER,
+                                         S(UiStyle::GeneralLongPressEditX), shortcutY + S(UiStyle::GeneralShortcutRowOffsetY),
+                                         S(UiStyle::GeneralLongPressEditW), S(UiStyle::HotkeyEditH), parent,
+                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CAPSLOCK_LONG_PRESS_MS)), GetParentInstance(parent), nullptr);
+    ApplyUiFont(longPressEdit);
+    AddGeneralControl(longPressEdit);
     control = CreateLabel(parent, S(UiStyle::ContentLeft), shortcutY + S(UiStyle::GeneralShortcutHintOffsetY),
                           S(UiStyle::GeneralGroupHintW), S(UiStyle::LabelH), text.generalShortcutHint);
     AddGeneralControl(control);
@@ -301,6 +312,7 @@ void TabGeneral::LoadControls(HWND parent, const Config& cfg) {
     }
 
     RefreshStartupRegistrationControl(g_settingsWindow ? g_settingsWindow : parent, true);
+    SetWindowTextW(GetDlgItem(parent, IDC_CAPSLOCK_LONG_PRESS_MS), std::to_wstring(cfg.capsLockLongPressMs).c_str());
     RefreshBrowserBridgeControl(parent);
     Button_SetCheck(GetDlgItem(parent, IDC_PARTIAL), cfg.enablePartial ? BST_CHECKED : BST_UNCHECKED);
     Button_SetCheck(GetDlgItem(parent, IDC_RESTORE_CLIPBOARD), cfg.restoreClipboardAfterPaste ? BST_UNCHECKED : BST_CHECKED);
@@ -317,6 +329,15 @@ void TabGeneral::SaveControls(HWND parent, Config& cfg) {
     HWND hwnd = parent;
     HotkeyConfig hotkey = GetHotkeyFromEdit(parent, IDC_HOTKEY);
     cfg.hotkey = HotkeyToString(hotkey);
+    {
+        wchar_t longPressBuf[16] = {};
+        GetWindowTextW(GetDlgItem(hwnd, IDC_CAPSLOCK_LONG_PRESS_MS), longPressBuf, 16);
+        // An empty or hand-edited box must not disable the hotkey: clamp instead of
+        // trusting the raw value (the hook clamps again when it reads the config).
+        cfg.capsLockLongPressMs = std::clamp(_wtoi(longPressBuf),
+                                             caps_lock_press::kMinLongPressMs,
+                                             caps_lock_press::kMaxLongPressMs);
+    }
 
     cfg.enablePartial = Button_GetCheck(GetDlgItem(hwnd, IDC_PARTIAL)) == BST_CHECKED;
     cfg.restoreClipboardAfterPaste = Button_GetCheck(GetDlgItem(hwnd, IDC_RESTORE_CLIPBOARD)) != BST_CHECKED;

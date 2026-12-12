@@ -183,6 +183,10 @@ UINT s_activeHotkeyKey = 0;
 bool s_capsLockHotkeyPending = false;
 bool s_capsLockLongPressActive = false;
 bool s_capsLockWasOn = false;
+// Tick of the KEYDOWN that opened the current CapsLock press. The verdict timer is a
+// lowest-priority WM_TIMER on the UI thread, so KEYUP can beat it; the measured hold
+// is what actually decides long press vs. tap.
+ULONGLONG s_capsLockPressStartTick = 0;
 HFONT s_defaultFont = nullptr;
 bool s_listenerSuspended = false;
 // Main key just recorded in the shortcut field. It may still be physically held, and
@@ -200,6 +204,14 @@ bool IsHotkeyEditWindow(HWND hwnd) {
     wchar_t cls[64] = {};
     if (GetClassNameW(hwnd, cls, 64) <= 0) return false;
     return _wcsicmp(cls, kHotkeyEditClass) == 0;
+}
+
+// User-tunable long-press threshold, clamped so a hand-edited config can neither
+// turn every tap into a recording nor make the hotkey unusable.
+UINT CapsLockLongPressThresholdMs() {
+    return static_cast<UINT>(std::clamp(g_config.capsLockLongPressMs,
+                                        caps_lock_press::kMinLongPressMs,
+                                        caps_lock_press::kMaxLongPressMs));
 }
 
 // A resume must be withheld while a held key could still be matched as the hotkey:
@@ -237,13 +249,14 @@ void ResetCapsLockHotkeyState() {
     if (target) KillTimer(target, kCapsLockLongPressTimer);
     if (s_capsLockHotkeyPending) {
         // The hook is going away mid-press (e.g. settings window opened), so
-        // the 300 ms long-press verdict will never arrive.  Make sure the
+        // the long-press verdict will never arrive.  Make sure the
         // capture-only phase started on KEYDOWN cannot be orphaned.
         PostHotkeyRecordingCommand(kHotkeyCaptureDiscard);
     }
     s_activeHotkeyKey = 0;
     s_capsLockHotkeyPending = false;
     s_capsLockLongPressActive = false;
+    s_capsLockPressStartTick = 0;
 }
 
 bool IsCapsLockOn() {
@@ -261,7 +274,7 @@ void SetHotkeyListenerSuspended(bool suspended) {
         // passed through, so the recording would never be stopped: terminate it here.
         const bool capsLockRecording = s_capsLockLongPressActive;
         const bool plainRecording = s_activeHotkeyKey != 0 && s_activeHotkeyKey != VK_CAPITAL;
-        ResetCapsLockHotkeyState();   // drops a pending 300 ms CapsLock capture if any
+        ResetCapsLockHotkeyState();   // drops a pending CapsLock capture if any
         if (capsLockRecording) {
             PostHotkeyRecordingCommand(kHotkeyCapsLockRecordingStop);
         } else if (plainRecording) {
@@ -297,15 +310,26 @@ void StartCapsLockHotkeyPress() {
     s_capsLockHotkeyPending = true;
     s_capsLockLongPressActive = false;
     s_capsLockWasOn = IsCapsLockOn();
+    s_capsLockPressStartTick = GetTickCount64();
     HWND target = EffectiveTargetWindow();
-    if (target) SetTimer(target, kCapsLockLongPressTimer, kCapsLockLongPressMs, nullptr);
-    // Capture starts immediately; the 300 ms timer only decides whether the
+    if (target) SetTimer(target, kCapsLockLongPressTimer, CapsLockLongPressThresholdMs(), nullptr);
+    // Capture starts immediately; the timer only decides whether the
     // collected PCM becomes a recording (long press) or is discarded (tap).
     PostHotkeyRecordingCommand(kHotkeyCaptureBegin);
 }
 
 void ActivateCapsLockLongPress() {
     if (s_activeHotkeyKey != VK_CAPITAL || !s_capsLockHotkeyPending || s_capsLockLongPressActive) return;
+    const UINT threshold = CapsLockLongPressThresholdMs();
+    const ULONGLONG held = GetTickCount64() - s_capsLockPressStartTick;
+    if (held < threshold) {
+        // A verdict queued for an earlier press (the timer message outlives the press
+        // that armed it, and the caller already killed that timer) must not activate a
+        // new press before it has been held long enough: re-arm for the remainder.
+        HWND target = EffectiveTargetWindow();
+        if (target) SetTimer(target, kCapsLockLongPressTimer, threshold - static_cast<UINT>(held), nullptr);
+        return;
+    }
     s_capsLockHotkeyPending = false;
     s_capsLockLongPressActive = true;
     PostHotkeyRecordingCommand(kHotkeyRecordingStart);
@@ -315,6 +339,15 @@ void FinishCapsLockHotkeyPress() {
     if (s_activeHotkeyKey != VK_CAPITAL) return;
     HWND target = EffectiveTargetWindow();
     if (target) KillTimer(target, kCapsLockLongPressTimer);
+
+    // The verdict is a lowest-priority WM_TIMER on the UI thread, so KEYUP can arrive
+    // before it even though the key was already held past the threshold. Decide by the
+    // measured hold here: otherwise such a press is misread as a tap, the pending
+    // capture is discarded and a CapsLock toggle is sent instead of a recording.
+    if (s_capsLockHotkeyPending && !s_capsLockLongPressActive &&
+        (GetTickCount64() - s_capsLockPressStartTick) >= CapsLockLongPressThresholdMs()) {
+        ActivateCapsLockLongPress();
+    }
 
     const bool wasLongPress = s_capsLockLongPressActive;
     const bool wasShortPress = s_capsLockHotkeyPending && !s_capsLockLongPressActive;
