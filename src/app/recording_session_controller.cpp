@@ -22,6 +22,7 @@
 #include "hotkey.h"
 #include "text_injector.h"
 #include "selection_context.h"
+#include "input_context.h"
 #include "ui_utils.h"
 #include "ui_strings.h"
 #include "engine_local.h"
@@ -33,6 +34,8 @@
 #include <algorithm>
 #include <vector>
 #include <mutex>
+#include <optional>
+#include <utility>
 
 std::unique_ptr<IStreamingAsrSession> g_activeStreamingSession;
 
@@ -43,7 +46,7 @@ static bool s_wasapiUsed = false;
 static std::wstring s_wasapiDeviceName;
 static UINT32 s_wasapiNativeRate = 0;
 
-static bool g_capturePendingOnly = false;
+static std::optional<input_context::CaptureFocus> s_pendingCapture;
 static bool g_stopDelayRestoreCapsLock = false;
 static bool g_stopDelayPending = false;
 static bool g_stopDelayHeldForRepress = false;
@@ -67,8 +70,7 @@ static void FinishMicrophoneTest(const wchar_t* result) {
         CloseAudioCapture();
     }
     if (result) {
-        ShowHud(result);
-        if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 2300, nullptr);
+        ShowHud(result, 2300);
     } else {
         HideHud();
     }
@@ -82,7 +84,6 @@ void ToggleMicrophoneTest() {
     if (g_recording || IsCapturePendingOnly() || s_micTestOwnsPress ||
         HasActiveStreamingSession() || g_hudIsRefining) return;
     s_micTestDeadline = GetTickCount64() + 30000;
-    if (g_hudWindow) KillTimer(g_hudWindow, kHudHideTimer);
     ShowHud(ui_strings::UiText().hudMicTestReady);
     SetTimer(g_mainWindow, kMicrophoneTestTimer, 100, nullptr);
 }
@@ -142,7 +143,7 @@ UINT32 GetWasapiNativeRate() { return s_wasapiNativeRate; }
 double GetRecordingMs() { return g_recordingMs; }
 ULONGLONG GetSessionStartTick() { return g_sessionStartTick; }
 
-bool IsCapturePendingOnly() { return g_capturePendingOnly; }
+bool IsCapturePendingOnly() { return s_pendingCapture.has_value(); }
 bool IsStopDelayPending() { return g_stopDelayPending; }
 void SetStopDelayPending(bool pending) { g_stopDelayPending = pending; }
 bool IsStopDelayRestoreCapsLock() { return g_stopDelayRestoreCapsLock; }
@@ -401,8 +402,7 @@ static void FinishAudioCaptureFailure(uint64_t generation,
         wasapi ? "wasapi" : "wavein",
         static_cast<unsigned long>(code),
         pcm.size());
-    ShowHud(hudText);
-    if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 2200, nullptr);
+    ShowHud(hudText, 2200);
 }
 
 void HandleAudioCaptureFailure(uint64_t generation,
@@ -426,10 +426,10 @@ void HandleAudioCaptureFailure(uint64_t generation,
     }
 
     if (!g_recording) {
-        if (g_capturePendingOnly || g_captureSuppressed.load(std::memory_order_acquire)) {
-            const bool wasPending = g_capturePendingOnly;
+        if (s_pendingCapture || g_captureSuppressed.load(std::memory_order_acquire)) {
+            const bool wasPending = IsCapturePendingOnly();
             const bool wasKeepAlive = g_captureSuppressed.load(std::memory_order_acquire);
-            g_capturePendingOnly = false;
+            s_pendingCapture.reset();
             g_captureConfigStale = false;
             asr_runtime_log::Write(
                 "event=capture_idle_failed generation=%llu source=%s code=0x%08lx pending=%d keepalive=%d",
@@ -472,7 +472,9 @@ void BeginCaptureOnly() {
         }
         return;
     }
-    if (g_capturePendingOnly) return;
+    if (s_pendingCapture) return;
+    const auto anchor = input_context::CaptureSensitiveFocusAnchor();
+    auto probe = input_context::BeginSensitiveFocusProbe(anchor);
     std::wstring error;
     AudioCaptureStartFailure captureFailure;
     if (!StartAudioCapture(error, &captureFailure)) {
@@ -484,12 +486,12 @@ void BeginCaptureOnly() {
             static_cast<unsigned long>(captureFailure.code));
         return;
     }
-    g_capturePendingOnly = true;
+    s_pendingCapture.emplace(anchor, std::move(probe));
     g_sessionStartTick = GetTickCount64();
 }
 
 void DiscardPendingCapture() {
-    if (!g_capturePendingOnly) {
+    if (!s_pendingCapture) {
         if (g_stopDelayHeldForRepress) {
             g_stopDelayHeldForRepress = false;
             g_stopDelayPending = true;
@@ -498,7 +500,7 @@ void DiscardPendingCapture() {
         }
         return;
     }
-    g_capturePendingOnly = false;
+    s_pendingCapture.reset();
     StopAudioCapture();
     if (g_captureConfigStale) {
         g_captureConfigStale = false;
@@ -509,7 +511,6 @@ void DiscardPendingCapture() {
 }
 
 void StartRecordingSession() {
-    if (g_hudWindow) KillTimer(g_hudWindow, kHudHideTimer);
     KillTimer(g_mainWindow, kRecordingStopDelayTimer);
     g_stopDelayPending = false;
     g_stopDelayHeldForRepress = false;
@@ -517,8 +518,7 @@ void StartRecordingSession() {
     ClearPendingStopAnchor();
     if (g_recording) return;
 
-    const bool resumePendingCapture = g_capturePendingOnly;
-    g_capturePendingOnly = false;
+    auto pendingCapture = std::exchange(s_pendingCapture, std::nullopt);
 
     g_hudIsRefining = false;
     g_hudHasSpoken = false;
@@ -531,7 +531,7 @@ void StartRecordingSession() {
     auto supersededStreamingSession = TakeActiveStreamingSession();
     ResetStreamingVadTrimmerState();
 
-    if (!resumePendingCapture) {
+    if (!pendingCapture) {
         std::wstring error;
         AudioCaptureStartFailure captureFailure;
         if (!StartAudioCapture(error, &captureFailure)) {
@@ -550,8 +550,7 @@ void StartRecordingSession() {
                 WideToUtf8(captureFailure.phase).c_str(),
                 static_cast<unsigned long>(captureFailure.code),
                 error.size());
-            ShowHud(error);
-            if (g_hudWindow) SetTimer(g_hudWindow, kHudHideTimer, 1800, nullptr);
+            ShowHud(error, 1800);
             return;
         }
         g_sessionStartTick = GetTickCount64();
@@ -584,7 +583,7 @@ void StartRecordingSession() {
         }
     }
 
-    const uint64_t attemptId = BeginAsrAttempt(g_config, selection);
+    const uint64_t attemptId = BeginAsrAttempt(g_config, selection, pendingCapture ? &*pendingCapture : nullptr);
     if (supersededStreamingSession) {
         supersededStreamingSession->Abort();
         supersededStreamingSession.reset();
@@ -813,8 +812,7 @@ void StopRecordingSession() {
             AbortAndResetActiveStreamingSession();
             asr_runtime_log::Write("event=attempt_skipped attempt=%llu kind=too_short pcm_bytes=%zu",
                                    static_cast<unsigned long long>(attemptId), pcm.size());
-            ShowHud(L"Too short");
-            SetTimer(g_hudWindow, kHudHideTimer, 1200, nullptr);
+            ShowHud(L"Too short", 1200);
             return;
         }
         FinishStreamingVadTrimmer();
@@ -845,8 +843,7 @@ void StopRecordingSession() {
             AbortAndResetActiveStreamingSession();
             asr_runtime_log::Write("event=attempt_skipped attempt=%llu kind=no_speech pcm_bytes=%zu",
                                    static_cast<unsigned long long>(attemptId), pcm.size());
-            ShowHud(L"No speech detected");
-            SetTimer(g_hudWindow, kHudHideTimer, 1500, nullptr);
+            ShowHud(L"No speech detected", 1500);
             return;
         }
         if (deferredFinal) {
@@ -883,8 +880,7 @@ void StopRecordingSession() {
         MarkActiveAttemptFinalHandled(attemptId);
         asr_runtime_log::Write("event=attempt_skipped attempt=%llu kind=too_short pcm_bytes=%zu",
                                static_cast<unsigned long long>(attemptId), pcm.size());
-        ShowHud(L"Too short");
-        SetTimer(g_hudWindow, kHudHideTimer, 1200, nullptr);
+        ShowHud(L"Too short", 1200);
         return;
     }
 
@@ -931,8 +927,7 @@ void StopRecordingSession() {
             MarkActiveAttemptFinalHandled(attemptId);
             asr_runtime_log::Write("event=attempt_skipped attempt=%llu kind=no_speech pcm_bytes=%zu",
                                    static_cast<unsigned long long>(attemptId), pcm.size());
-            ShowHud(L"No speech detected");
-            SetTimer(g_hudWindow, kHudHideTimer, 1500, nullptr);
+            ShowHud(L"No speech detected", 1500);
             return;
         }
     }

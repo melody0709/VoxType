@@ -18,6 +18,7 @@ extern bool g_hudIsRefining;
 void SetHudRecording(bool recording);
 bool IsHudRecording();
 HudActionKind CurrentHudActionKind();
+std::wstring CurrentHudCopyText();
 
 
 void AddTrayIcon(HWND hwnd);
@@ -29,13 +30,13 @@ UINT32 HudWrappedLineCount(const std::wstring& text,
                            float maxScreenWidthFraction);
 HudSize IdealHudSize(const std::wstring& text, const RECT& workArea, float scale);
 void PositionHud(HWND hwnd);
-void ShowHud(const std::wstring& text);
+void ShowHud(const std::wstring& text, UINT autoHideMs = 0);
 void ShowHudConstrained(const std::wstring& text,
                         float maxWidthDip,
                         float maxScreenWidthFraction,
                         int maxLines,
                         int fixedLines = 0);
-void ShowHudAction(const HudActionSpec& spec);
+void ShowHudAction(HudActionSpec spec);
 void StartHudRecordingAnimation();
 void HideHud();
 HFONT MakeFont(int pointSize, int weight);

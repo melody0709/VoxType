@@ -85,8 +85,8 @@ constexpr int GeneralStartupCheckInShortcutW = 430;
 // InputLeft). The CapsLock long-press threshold sits on the same row, to its right.
 constexpr int GeneralHotkeyEditW = 300;
 constexpr int GeneralLongPressLabelX = 500;
-constexpr int GeneralLongPressLabelW = 170;
-constexpr int GeneralLongPressEditX = 678;
+constexpr int GeneralLongPressLabelW = 204;
+constexpr int GeneralLongPressEditX = 712;
 constexpr int GeneralLongPressEditW = 90;
 // 组内单行 hint 的宽度：组内可用宽 = GeneralGroupW − (ContentLeft − GeneralGroupX) = 788 − 12
 // = 776，取 770 让英文整句（~82 字符，96 DPI 约 450 px）还留余量；中文更短。

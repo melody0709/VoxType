@@ -83,6 +83,8 @@ ClipboardCopyStatus CopyTextToClipboardFallback(const std::wstring& text,
                                  bool* skippedDueToPassword = nullptr,
                                  bool checkCurrentFocusPassword = true);
 bool IsCurrentFocusWin32Password();
+std::wstring TakeCancelledClipboardCopy(LPARAM token);
+void ClearClipboardRecovery();
 void InvalidatePendingClipboardRestore();
 bool IsCapsLockOn();
 void SendCapsLockTap();

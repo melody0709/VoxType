@@ -36,10 +36,21 @@ HotkeyConfig ConfiguredHotkeyOrDefault(const std::wstring& text);
 HotkeyConfig CurrentConfiguredHotkey();
 bool ModifiersMatch(const HotkeyConfig& hotkey);
 
+// KBDLLHOOKSTRUCT::time and GetTickCount share a wrapping millisecond clock.
+struct CapsLockPressTiming {
+    DWORD downTime;
+    UINT thresholdMs;
+
+    [[nodiscard]] constexpr UINT RemainingMs(DWORD eventTime) const noexcept {
+        const DWORD held = eventTime - downTime;
+        return held < thresholdMs ? thresholdMs - held : 0;
+    }
+};
+
 void ResetCapsLockHotkeyState();
-void StartCapsLockHotkeyPress();
+void StartCapsLockHotkeyPress(DWORD eventTime);
 void ActivateCapsLockLongPress();
-void FinishCapsLockHotkeyPress();
+void FinishCapsLockHotkeyPress(DWORD eventTime);
 bool IsCapsLockOn();
 void SendCapsLockTap();
 

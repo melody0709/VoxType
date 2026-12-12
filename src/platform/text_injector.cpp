@@ -18,6 +18,7 @@
 #include <memory>
 #include <ranges>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "user32.lib")
@@ -360,6 +361,8 @@ struct PendingFallbackCopy {
 
 static std::unique_ptr<selection_context::ClipboardSnapshot> s_pendingClipboardRestore;
 static PendingFallbackCopy s_pendingFallbackCopy;
+static std::wstring s_cancelledCopy;
+static LPARAM s_cancelledCopyToken = 0;
 static DWORD s_expectedClipboardSeq = 0;
 static bool s_clipboardPastePending = false;
 static bool s_restoreAfterPaste = true;
@@ -431,7 +434,13 @@ bool RestorePendingClipboard() {
     const bool stillOurs = IsPendingClipboardStillOurs();
     if (!stillOurs) {
         if (s_pendingFallbackCopy.active && g_mainWindow) {
-            PostMessageW(g_mainWindow, kClipboardDiagnosticMessage, kClipboardFallbackCancelled, 0);
+            // Match the notification to the queued text even if another result
+            // has replaced the tray cache before the UI handles this message.
+            s_cancelledCopy = std::move(s_pendingFallbackCopy.text);
+            if (!PostMessageW(g_mainWindow, kClipboardDiagnosticMessage,
+                              kClipboardFallbackCancelled, ++s_cancelledCopyToken)) {
+                s_cancelledCopy.clear();
+            }
         }
         if (s_pendingClipboardRestore) {
             s_pendingClipboardRestore->Dismiss();
@@ -806,6 +815,17 @@ const char* InjectionFailureReasonName(InjectionFailureReason reason) {
     case InjectionFailureReason::DeliveryFailed: return "delivery_failed";
     }
     return "unknown";
+}
+
+std::wstring TakeCancelledClipboardCopy(LPARAM token) {
+    if (token != s_cancelledCopyToken) return {};
+    return std::exchange(s_cancelledCopy, {});
+}
+
+void ClearClipboardRecovery() {
+    s_cancelledCopy.clear();
+    s_pendingFallbackCopy = {};
+    s_shortcutPaste.copyOnFailure = false;
 }
 
 void InvalidatePendingClipboardRestore() {

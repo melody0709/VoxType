@@ -9,10 +9,6 @@ constexpr bool IsHighSurrogate(wchar_t ch) noexcept {
     return ch >= 0xD800 && ch <= 0xDBFF;
 }
 
-constexpr bool IsLowSurrogate(wchar_t ch) noexcept {
-    return ch >= 0xDC00 && ch <= 0xDFFF;
-}
-
 } // namespace
 
 std::wstring SanitizeHudPreviewText(std::wstring_view raw, size_t maxChars) {
@@ -45,10 +41,6 @@ std::wstring SanitizeHudPreviewText(std::wstring_view raw, size_t maxChars) {
     size_t cut = maxChars;
     if (cut > 0 && IsHighSurrogate(collapsed[cut - 1])) {
         --cut;
-    } else if (cut < collapsed.size() && IsLowSurrogate(collapsed[cut])) {
-        if (cut > 0 && IsHighSurrogate(collapsed[cut - 1])) {
-            --cut;
-        }
     }
     while (cut > 0 && collapsed[cut - 1] == L' ') {
         --cut;

@@ -2,12 +2,14 @@
 
 > 🇨🇳 [中文版](doc/CHANGELOG_zh.md)
 
-## v0.13.5 (2026-12-10)
+## v0.13.5 (2026-12-12)
 
-### Configurable CapsLock Long-Press Threshold & Verdict Race Fix
-- **Long-press threshold is now a setting**: `Long-press ms` sits next to the hotkey field on General & Input (`caps_lock_long_press_ms`, default **200 ms**, clamped to 50–2000 ms). Existing configs without the key pick up the new default; short presses still toggle Caps Lock.
-- **Fixed the gray zone between the verdict timer and key-up**: the long-press verdict is a lowest-priority `WM_TIMER` on the UI thread, so a KEYUP could arrive first and the press was misread as a tap (pending capture discarded, a CapsLock toggle sent, no recording). The hold is now measured from KEYDOWN, so a press that already reached the threshold still starts a recording.
-- **Stale verdicts cannot activate a new press early**: a timer message left over from an earlier press re-arms for the remaining time instead of activating the current press before it has been held long enough.
+### CapsLock and transcript recovery
+- Set the CapsLock threshold in General & Input (`caps_lock_long_press_ms`, 50–2000 ms). An empty field or an older configuration uses 200 ms. Saving shows the effective value.
+- Key event timestamps decide pending presses even if the UI thread is busy. A stale timer can only re-arm for the time remaining. A tap discards audio once and toggles Caps Lock.
+- Sensitive-field checks start before CapsLock audio capture. A focus change before activation excludes that recording from shared history.
+- HUD Copy preserves the full text behind the preview across late results and clipboard delays. Switching to Retry clears the old hide timer.
+- Release builds now run the HUD assertions and hotkey tests. A failing offline test returns a nonzero build exit code.
 
 ## v0.13.4 (2026-12-09)
 

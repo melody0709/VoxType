@@ -22,11 +22,27 @@ enum class HudHitTarget {
 struct HudActionSpec {
     HudActionKind kind = HudActionKind::None;
     std::wstring statusText;
-    std::wstring previewText;
+    // Keep the complete payload intact. Only the displayed line is shortened.
+    std::wstring content;
     std::wstring buttonText;
     UINT autoHideMs = kHudUnconfirmedAutoHideMs;
     bool clickBodyTriggersAction = false;
     UINT commandId = 0;
+
+    [[nodiscard]] std::wstring CopyText() const {
+        return kind == HudActionKind::CopyTranscript ? content : std::wstring{};
+    }
+};
+
+struct HudHideDeadline {
+    ULONGLONG due = 0;
+
+    void Set(ULONGLONG now, UINT delayMs) noexcept {
+        due = delayMs ? now + delayMs : 0;
+    }
+    [[nodiscard]] bool Expired(ULONGLONG now) const noexcept {
+        return due && now >= due;
+    }
 };
 
 struct HudRectDip {

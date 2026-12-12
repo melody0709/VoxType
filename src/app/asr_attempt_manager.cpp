@@ -11,6 +11,7 @@
 #include "asr_context.h"
 #include "asr_dispatcher.h"
 #include "asr_history.h"
+#include "input_context.h"
 #include "doubao_ime_asr.h"
 #include "doubao_ime_streaming_session.h"
 #include "qwen_streaming_session.h"
@@ -608,7 +609,8 @@ bool RetryLastAsr() {
     return true;
 }
 
-uint64_t BeginAsrAttempt(const Config& config, SelectionContext selection) {
+uint64_t BeginAsrAttempt(const Config& config, SelectionContext selection,
+                         const input_context::CaptureFocus* pendingFocus) {
     // A new recording ends the lifetime of the previous injection: undo and the
     // organization hotkey must not act on text that the user already moved past.
     injection_ledger::Invalidate();
@@ -630,7 +632,19 @@ uint64_t BeginAsrAttempt(const Config& config, SelectionContext selection) {
     // when the element no longer matches, so this is a cross-check rather than a
     // start-of-recording snapshot. The answer is read when the transcript
     // arrives, so nothing here delays the recording start.
-    attemptConfig.asrSensitiveProbe = input_context::BeginSensitiveFocusProbe();
+    const auto current = input_context::CaptureSensitiveFocusAnchor();
+    if (pendingFocus) {
+        input_context::RecheckCaptureFocus(*pendingFocus, current,
+                                           input_context::IsWin32PasswordEditWindow(current.focus));
+        attemptConfig.asrSensitiveProbe = pendingFocus->probe;
+    }
+    // A browser or virtual editor can change fields without changing HWND.
+    // Re-probe an earlier Safe answer. Never replace an unknown or password
+    // answer with a fresh Safe verdict from a different point in the press.
+    if (!pendingFocus || input_context::SensitiveFocusAnswer(pendingFocus->probe) ==
+                             input_context::kSensitiveProbeSafe) {
+        attemptConfig.asrSensitiveProbe = input_context::BeginSensitiveFocusProbe(current);
+    }
 
     // Focused-field context: gated on the focused-field switch only. Existing
     // behaviour, unchanged.

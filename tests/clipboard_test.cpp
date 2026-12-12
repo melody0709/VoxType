@@ -913,8 +913,8 @@ int main(int argc, char** argv) {
         DestroyWindow(winB);
     }
 
-    // 6. Pending paste: normal completion, external clipboard change, and shutdown.
-    for (int mode = 0; mode < 3; ++mode) {
+    // 6. Pending paste: completion, ownership loss, shutdown, and session lock.
+    for (int mode = 0; mode < 4; ++mode) {
         g_config.restoreClipboardAfterPaste = true;
         expectExclusion = true;
         assert(selection_context::SetClipboardText(L"preexisting", owner,
@@ -968,6 +968,10 @@ int main(int argc, char** argv) {
         if (mode == 2) {
             platform::CleanupClipboardOnExit();
             assert(selection_context::ReadClipboardText(text) && text == offeredText);
+        } else if (mode == 3) {
+            platform::ClearClipboardRecovery();
+            assert(!platform::s_pendingFallbackCopy.active);
+            assert(platform::s_clipboardPastePending);
         }
 
         // Unpause peer and pump SendMessageCallbackW completion on our main thread.
@@ -980,19 +984,25 @@ int main(int argc, char** argv) {
                 if (msg.message == kClipboardDiagnosticMessage &&
                     msg.wParam == (mode == 0 ? kClipboardFallbackCopied : kClipboardFallbackCancelled)) {
                     completionNotified = true;
+                    if (mode == 1) {
+                        assert(platform::TakeCancelledClipboardCopy(msg.lParam + 1).empty());
+                        assert(platform::TakeCancelledClipboardCopy(msg.lParam) == L"fallback survives restore");
+                        assert(platform::TakeCancelledClipboardCopy(msg.lParam).empty());
+                    }
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
             if (WaitForSingleObject(pasteConsumed, 0) == WAIT_OBJECT_0 &&
-                (mode == 2 || completionNotified)) {
+                (mode == 2 || completionNotified || (mode == 3 && !platform::s_clipboardPastePending))) {
                 break;
             }
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
         }
         assert(WaitForSingleObject(pasteConsumed, 0) == WAIT_OBJECT_0);
-        assert(mode == 2 || completionNotified);
-        const std::wstring finalClipboard = mode == 0 ? L"fallback survives restore" : offeredText;
+        assert(mode >= 2 || completionNotified);
+        const std::wstring finalClipboard = mode == 0 ? L"fallback survives restore" :
+            (mode == 3 ? L"preexisting" : offeredText);
         assert(selection_context::ReadClipboardText(text) && text == finalClipboard);
         wchar_t peerBuf[128] = {};
         GetWindowTextW(peer, peerBuf, static_cast<int>(std::size(peerBuf)));

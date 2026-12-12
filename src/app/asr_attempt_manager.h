@@ -48,7 +48,9 @@ void RecognizeAsync(const std::vector<BYTE>& pcm,
                     HWND stopRootWindow = nullptr,
                     DWORD stopRootProcessId = 0);
 
-uint64_t BeginAsrAttempt(const Config& config, SelectionContext selection = {});
+namespace input_context { struct CaptureFocus; }
+uint64_t BeginAsrAttempt(const Config& config, SelectionContext selection,
+                         const input_context::CaptureFocus* pendingFocus);
 uint64_t RecordCaptureStartFailure(const Config& config, const AudioCaptureStartFailure& failure);
 
 uint64_t ActiveAsrAttemptId();

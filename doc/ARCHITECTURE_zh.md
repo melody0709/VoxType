@@ -183,7 +183,8 @@ Settings 是普通 Win32 窗口，目前分 5 个 tab：
 - 物理 `CapsLock` 按下时先拦截，不立即触发系统大小写切换。
 - 在长按阈值（`caps_lock_long_press_ms`，默认 200ms，钳制 50–2000ms）之前松开视为短按，程序补发一次 `CapsLock`，让系统正常切换大小写。
 - 按住达到该阈值视为长按，开始录音；松开后停止录音并恢复按下前的 Caps Lock 状态。
-- 判定定时器是 UI 线程最低优先级的 `WM_TIMER`，KEYUP 可能抢先到达；因此最终判定按 KEYDOWN 起实测的按住时长收口，上一按遗留的判定消息只按剩余时间重挂定时器，不会提前激活当前这一按。
+- 首次按下时固定本次阈值。若松键时尚未判定，使用两次 `KBDLLHOOKSTRUCT::time` 的无符号差值计算时长，覆盖计数器回绕。提前到达的 `WM_TIMER` 仅按剩余时间重挂。
+- `BeginCaptureOnly` 在打开麦克风前启动敏感焦点探测。`BeginAsrAttempt` 复核前台和焦点 HWND。焦点不一致时禁止写入共享历史，晚到的 Safe 无法覆盖此判定，明确的密码信号优先。同一 HWND 可承载多个虚拟控件，早期 Safe 在长按成立时会再次探测。
 - 补发的 `CapsLock` 注入事件会被 hook 放行，避免递归拦截。
 
 ### 录音
@@ -238,6 +239,7 @@ DLL/模型和 Portable 配置错误地按工具 exe 所在目录解析。
 - Direct2D 绘制胶囊背景、细边框、5 根音量条，以及可交互模式下的两行状态/省略号预览与右侧同心圆角动作按钮（`复制` / `重试`）。
 - DirectWrite 绘制状态、预览与按钮文本，并用 DIP 进行测量、布局和 `CreateEllipsisTrimmingSign` 截断。
 - 鼠标悬停在可交互 HUD 上时通过 `TrackMouseEvent(TME_LEAVE)` 暂停自动隐藏（带 30 秒安全上限），移出后短延迟收起，右键可立即关闭。
+- `ID_HUD_COPY_TRANSCRIPT` 复制当前动作保存的完整原文。托盘使用独立的找回缓存。HUD 切换或隐藏时清除原动作与隐藏期限。延迟剪贴板通知按录音编号或取消令牌匹配。
 - Win32 窗口尺寸使用当前窗口 DPI 将 DIP 转为物理像素，避免高 DPI 下文本裁切。
 - 录音回调计算每个音频 buffer 的 PCM RMS，归一化后驱动音量条。
 - 音量条使用 attack/release 平滑，录音期间通过约 33ms 定时器重绘。
@@ -384,6 +386,7 @@ Portable 包通过 `<app-root>\portable.flag` 识别，并继续使用解压目�
   "enable_partial": true,
   "postprocess": "itn",
   "hotkey": "CapsLock",
+  "caps_lock_long_press_ms": 200,
   "restore_clipboard_after_paste": false,
   "diagnostic_audio_mode": "off",
   "llm_provider": "DeepSeek",

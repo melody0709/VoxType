@@ -398,11 +398,16 @@ add_test(NAME hud_pagination_test COMMAND hud_pagination_test)
 add_executable(hud_action_test
     tests/hud_action_test.cpp
     src/ui/hud_action.cpp
+    src/ui/hud.cpp
+    src/ui/ui_theme.cpp
+    src/core/app_state.cpp
 )
 target_compile_definitions(hud_action_test PRIVATE UNICODE _UNICODE)
 target_include_directories(hud_action_test PRIVATE
     "${CMAKE_SOURCE_DIR}/src/ui"
+    "${CMAKE_SOURCE_DIR}/src/core"
 )
+target_link_libraries(hud_action_test PRIVATE d2d1 dwrite shcore)
 if(MSVC)
     target_compile_options(hud_action_test PRIVATE /O2 /EHsc /utf-8)
 endif()
@@ -410,6 +415,26 @@ set_target_properties(hud_action_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/../../artifacts/tests"
 )
 add_test(NAME hud_action_test COMMAND hud_action_test)
+
+add_executable(hotkey_test
+    tests/hotkey_test.cpp
+    src/core/path_service.cpp
+    src/ui/ui_theme.cpp
+    src/ui/ui_strings.cpp
+)
+target_compile_definitions(hotkey_test PRIVATE UNICODE _UNICODE)
+target_include_directories(hotkey_test PRIVATE
+    "${CMAKE_SOURCE_DIR}/src/ui"
+    "${CMAKE_SOURCE_DIR}/src/core"
+)
+target_link_libraries(hotkey_test PRIVATE imm32)
+if(MSVC)
+    target_compile_options(hotkey_test PRIVATE /O2 /EHsc /utf-8)
+endif()
+set_target_properties(hotkey_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/../../artifacts/tests"
+)
+add_test(NAME hotkey_test COMMAND hotkey_test)
 
 add_executable(dialog_positioning_test
     tests/dialog_positioning_test.cpp

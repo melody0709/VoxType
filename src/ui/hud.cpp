@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 #include <windowsx.h>
 #include <ShellScalingApi.h>  // GetDpiForMonitor, MDT_EFFECTIVE_DPI
 
@@ -57,6 +58,7 @@ int g_hudFixedLines = 0;
 
 HudActionSpec g_hudAction;
 HudActionLayout g_hudActionLayout;
+HudHideDeadline g_hideDeadline;
 bool g_hudHovered = false;
 bool g_hudTrackingLeave = false;
 HudHitTarget g_hudHoverTarget = HudHitTarget::None;
@@ -78,9 +80,21 @@ void SetHudInteractive(HWND hwnd, bool interactive) {
     }
 }
 
+void ScheduleHudHide(HWND hwnd, UINT delayMs) {
+    g_hideDeadline.Set(GetTickCount64(), delayMs);
+    if (!hwnd) return;
+    if (delayMs) SetTimer(hwnd, kHudHideTimer, delayMs, nullptr);
+    else KillTimer(hwnd, kHudHideTimer);
+}
+
 void ResetHudActionState(HWND hwnd) {
     if (hwnd && GetCapture() == hwnd) {
         ReleaseCapture();
+    }
+    ScheduleHudHide(hwnd, 0);
+    if (hwnd && g_hudTrackingLeave) {
+        TRACKMOUSEEVENT cancel = {sizeof(cancel), TME_CANCEL | TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&cancel);
     }
     g_hudAction = {};
     g_hudActionLayout = {};
@@ -152,6 +166,10 @@ void ConfigureEllipsisFormat(IDWriteTextFormat* format, IDWriteInlineObject** el
 
 HudActionKind CurrentHudActionKind() {
     return g_hudAction.kind;
+}
+
+std::wstring CurrentHudCopyText() {
+    return g_hudAction.CopyText();
 }
 
 // Return DPI scale for a specific monitor (not tied to a window).
@@ -284,7 +302,7 @@ void PositionHud(HWND hwnd) {
             g_hudAction.statusText, 4096.0f, DWRITE_WORD_WRAPPING_NO_WRAP);
         const auto previewMetrics = MeasureTextWithFormat(
             g_hudPreviewTextFormat ? g_hudPreviewTextFormat : g_hudTextFormat,
-            g_hudAction.previewText, 4096.0f, DWRITE_WORD_WRAPPING_NO_WRAP);
+            g_hudText, 4096.0f, DWRITE_WORD_WRAPPING_NO_WRAP);
         const auto buttonMetrics = MeasureTextWithFormat(
             g_hudButtonTextFormat ? g_hudButtonTextFormat : g_hudTextFormat,
             g_hudAction.buttonText, 1024.0f, DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -293,7 +311,7 @@ void PositionHud(HWND hwnd) {
             statusMetrics.widthIncludingTrailingWhitespace,
             previewMetrics.widthIncludingTrailingWhitespace,
             buttonMetrics.widthIncludingTrailingWhitespace,
-            !g_hudAction.previewText.empty());
+            !g_hudText.empty());
         hud = { g_hudActionLayout.widthDip, g_hudActionLayout.heightDip };
     } else {
         hud = IdealHudSize(g_hudText, mi.rcWork, scale);
@@ -345,8 +363,9 @@ static void ShowHudInternal(const std::wstring& text,
     InvalidateRect(g_hudWindow, nullptr, TRUE);
 }
 
-void ShowHud(const std::wstring& text) {
+void ShowHud(const std::wstring& text, UINT autoHideMs) {
     ShowHudInternal(text, 0.0f, 0.0f, 0, 0);
+    if (autoHideMs) ScheduleHudHide(g_hudWindow, autoHideMs);
 }
 
 void ShowHudConstrained(const std::wstring& text,
@@ -357,7 +376,7 @@ void ShowHudConstrained(const std::wstring& text,
     ShowHudInternal(text, maxWidthDip, maxScreenWidthFraction, maxLines, fixedLines);
 }
 
-void ShowHudAction(const HudActionSpec& spec) {
+void ShowHudAction(HudActionSpec spec) {
     if (g_recording.load()) return;
     if (spec.kind == HudActionKind::None) {
         ShowHud(spec.statusText);
@@ -371,18 +390,13 @@ void ShowHudAction(const HudActionSpec& spec) {
     }
 
     ResetHudActionState(g_hudWindow);
-    g_hudAction = spec;
-    g_hudAction.statusText = SanitizeHudPreviewText(spec.statusText, 120);
-    g_hudAction.previewText = SanitizeHudPreviewText(spec.previewText);
-    g_hudText = g_hudAction.previewText.empty() ? g_hudAction.statusText : g_hudAction.previewText;
+    spec.statusText = SanitizeHudPreviewText(spec.statusText, 120);
+    g_hudText = SanitizeHudPreviewText(spec.content);
+    g_hudAction = std::move(spec);
     SetHudInteractive(g_hudWindow, true);
     PositionHud(g_hudWindow);
     KillTimer(g_hudWindow, kHudAnimationTimer);
-    if (g_hudAction.autoHideMs > 0) {
-        SetTimer(g_hudWindow, kHudHideTimer, g_hudAction.autoHideMs, nullptr);
-    } else {
-        KillTimer(g_hudWindow, kHudHideTimer);
-    }
+    ScheduleHudHide(g_hudWindow, g_hudAction.autoHideMs);
     InvalidateRect(g_hudWindow, nullptr, TRUE);
 }
 
@@ -394,10 +408,10 @@ void StartHudRecordingAnimation() {
 }
 
 void HideHud() {
+    ResetHudActionState(g_hudWindow);
+    g_hudText.clear();
     if (g_hudWindow) {
         KillTimer(g_hudWindow, kHudAnimationTimer);
-        KillTimer(g_hudWindow, kHudHideTimer);
-        ResetHudActionState(g_hudWindow);
         SetHudInteractive(g_hudWindow, false);
         ShowWindow(g_hudWindow, SW_HIDE);
     }
@@ -657,11 +671,11 @@ void DrawHudDirect2D(HWND hwnd) {
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL);
 
-        if (!g_hudAction.previewText.empty()) {
+        if (!g_hudText.empty()) {
             g_hudBrush->SetColor(D2D1::ColorF(0.965f, 0.975f, 0.99f, 0.98f));
             g_hudRenderTarget->DrawTextW(
-                g_hudAction.previewText.c_str(),
-                static_cast<UINT32>(g_hudAction.previewText.size()),
+                g_hudText.c_str(),
+                static_cast<UINT32>(g_hudText.size()),
                 g_hudPreviewTextFormat ? g_hudPreviewTextFormat : g_hudTextFormat,
                 ToD2DRect(g_hudActionLayout.previewRect),
                 g_hudBrush,
@@ -778,7 +792,7 @@ LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         bool needsRepaint = false;
         if (!g_hudHovered) {
             g_hudHovered = true;
-            SetTimer(hwnd, kHudHideTimer, kHudHoverMaxHoldMs, nullptr);
+            ScheduleHudHide(hwnd, kHudHoverMaxHoldMs);
             needsRepaint = true;
         }
         const float scale = DpiScaleForWindow(hwnd);
@@ -800,9 +814,9 @@ LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         const bool wasHovered = g_hudHovered || g_hudHoverTarget != HudHitTarget::None;
         g_hudHovered = false;
         g_hudHoverTarget = HudHitTarget::None;
-        if (g_hudAction.kind != HudActionKind::None && !g_recording.load() &&
+        if (wasHovered && g_hudAction.kind != HudActionKind::None && !g_recording.load() &&
             g_hudPressedTarget == HudHitTarget::None) {
-            SetTimer(hwnd, kHudHideTimer, kHudHoverLeaveHideMs, nullptr);
+            ScheduleHudHide(hwnd, kHudHoverLeaveHideMs);
         }
         if (wasHovered) {
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -853,7 +867,7 @@ LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hudTrackingLeave = false;
             g_hudHoverTarget = HudHitTarget::None;
             if (g_hudAction.kind != HudActionKind::None && !g_recording.load()) {
-                SetTimer(hwnd, kHudHideTimer, kHudHoverLeaveHideMs, nullptr);
+                ScheduleHudHide(hwnd, kHudHoverLeaveHideMs);
             }
         }
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -863,7 +877,7 @@ LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (g_hudPressedTarget != HudHitTarget::None) {
             g_hudPressedTarget = HudHitTarget::None;
             if (!g_hudHovered && g_hudAction.kind != HudActionKind::None && !g_recording.load()) {
-                SetTimer(hwnd, kHudHideTimer, kHudHoverLeaveHideMs, nullptr);
+                ScheduleHudHide(hwnd, kHudHoverLeaveHideMs);
             }
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -880,10 +894,16 @@ LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             InvalidateRect(hwnd, nullptr, FALSE);
-        } else {
-            KillTimer(hwnd, static_cast<UINT_PTR>(wParam));
-            if (g_recording.load()) return 0;
-            HideHud();
+        } else if (wParam == kHudHideTimer && g_hideDeadline.due) {
+            // KillTimer cannot retract an already queued message for an older HUD.
+            const auto now = GetTickCount64();
+            if (!g_hideDeadline.Expired(now)) {
+                SetTimer(hwnd, kHudHideTimer, static_cast<UINT>(g_hideDeadline.due - now), nullptr);
+            } else if (g_recording.load()) {
+                ScheduleHudHide(hwnd, 0);
+            } else {
+                HideHud();
+            }
         }
         return 0;
     case WM_ERASEBKGND:

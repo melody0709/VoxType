@@ -480,18 +480,29 @@ int wmain() {
                   defaults.qwenKeepDialect && defaults.qwenDisfluencyRemovalEnabled,
               "Qwen context, heartbeat, dialect and polish switches default to on");
     }
-    // 28) 全量 113 个持久化字段 Legacy JSON 配置夹具反序列化保真回归测试
+    // 28) 全量 114 个持久化字段 Legacy JSON 配置夹具反序列化保真回归测试
     //     条目数在这里是"变更探测器"：任何注册表条目被删/被加都必须同步改这一行。
     //     102 -> 104（P3 voice_punct_mode / voice_spacing_enabled）、
     //     104 -> 109（P2 asr_learning_* 三项 + P6 asr_undo_* 两项）、
     //     109 -> 110（P1 doubao_context_enabled）、110 -> 111（P5 voice_auto_organize_enabled）、
     //     111 -> 110（移除无消费者的 asr_undo_window_ms，S3 落地时再加回）、
     //     111 -> 113（新增 copy_to_clipboard_on_failure / clipboard_fallback_on_window_switch）
+    //     113 -> 114（新增 caps_lock_long_press_ms）
     //     都是有意上调，不是漂移。
     {
         config_registry::InitializeRegistry();
         const auto& reg = config_registry::Registry::Instance();
-        CHECK(reg.GetEntries().size() == 113, "registry total entry count is 113");
+        CHECK(reg.GetEntries().size() == 114, "registry total entry count is 114");
+        for (const int delay : {50, 200, 347, 2000}) {
+            Config sample;
+            sample.capsLockLongPressMs = delay;
+            Config loaded;
+            loaded.capsLockLongPressMs = 0;
+            reg.LoadJson(loaded, reg.SaveJson(sample));
+            CHECK(loaded.capsLockLongPressMs == delay, "CapsLock threshold round trip");
+        }
+        CHECK(caps_lock_press::ClampLongPressMs(49) == 50 &&
+              caps_lock_press::ClampLongPressMs(2001) == 2000, "CapsLock threshold limits");
 
         const std::string legacyJson = R"({
             "config_version": 15,
@@ -596,6 +607,7 @@ int wmain() {
 
         CHECK(cfg.configVersion == 15, "legacy fixture 1: version");
         CHECK(cfg.hotkey == L"Ctrl+Shift+Space", "legacy fixture 2: hotkey");
+        CHECK(cfg.capsLockLongPressMs == 200, "legacy fixture defaults CapsLock threshold to 200 ms");
         CHECK(cfg.modelId == L"SenseVoiceSmall", "legacy fixture 3: modelId");
         CHECK(cfg.modelDir == L"D:\\models\\custom", "legacy fixture 4: modelDir");
         CHECK(cfg.threads == L"4", "legacy fixture 5: threads");
@@ -1181,6 +1193,31 @@ int wmain() {
         CHECK(input_context::SensitiveFocusAnswer(nullptr) ==
                   input_context::kSensitiveProbeUnknownNoProbe,
               "a missing probe reports unknown_no_probe, not sensitive");
+
+        {
+            using namespace input_context;
+            const SensitiveFocusAnchor start{reinterpret_cast<HWND>(1), reinterpret_cast<HWND>(2)};
+            const SensitiveFocusAnchor other{start.foreground, reinterpret_cast<HWND>(3)};
+            CaptureFocus capture{start, std::make_shared<std::atomic<int>>(kSensitiveProbeUnknownNotStarted)};
+            RecheckCaptureFocus(capture, other, false);
+            PublishSensitiveProbeAnswer(*capture.probe, kSensitiveProbeSafe);
+            CHECK(SensitiveFocusAnswer(capture.probe) == kSensitiveProbeUnknownFocusMoved &&
+                      MustSkipHistoryForFocus(capture.probe), "late Safe cannot undo a focus change");
+            PublishSensitiveProbeAnswer(*capture.probe, kSensitiveProbeSensitive);
+            RecheckCaptureFocus(capture, other, false);
+            CHECK(SensitiveFocusAnswer(capture.probe) == kSensitiveProbeSensitive,
+                  "password evidence survives a focus change");
+            capture.probe->store(kSensitiveProbeSafe);
+            RecheckCaptureFocus(capture, start, false);
+            CHECK(!MustSkipHistoryForFocus(capture.probe), "stable capture keeps a safe verdict");
+            RecheckCaptureFocus(capture, {other.focus, start.focus}, false);
+            CHECK(MustSkipHistoryForFocus(capture.probe), "foreground change revokes an early Safe");
+            capture.probe->store(kSensitiveProbeUnknownNotStarted);
+            RecheckCaptureFocus(capture, start, true);
+            PublishSensitiveProbeAnswer(*capture.probe, kSensitiveProbeSafe);
+            CHECK(SensitiveFocusAnswer(capture.probe) == kSensitiveProbeSensitive,
+                  "password seen at activation wins over a pending worker");
+        }
 
         // The UIA password property is tri-state: only an explicit boolean false
         // may ever become Safe, so a control whose password state cannot be read

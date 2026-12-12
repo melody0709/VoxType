@@ -102,7 +102,7 @@ the packager re-extracts and hashes each result before publishing it.
 - `Hold hotkey` — Click the input box then press the hotkey to record
   - `Esc` cancels this recording, `Backspace/Delete` clears the hotkey
   - Default CapsLock: Short press toggles Caps Lock, long press (200ms by default) triggers voice input
-  - `Long-press ms` — CapsLock long-press threshold in milliseconds, right next to the hotkey field (default `200`, clamped to `50`–`2000`). Shorter presses still toggle Caps Lock.
+  - **Long press (50–2000 ms)** is available when CapsLock is the shortcut key. Clear the field and save to restore the 200 ms default. Saving displays the effective value.
   - The recording hotkey stays active while Settings is open (press it to try it out); it is suspended only while this input box holds focus
 - `Partial result` — Live typewriter preview while speaking; applies to every streaming backend (Local, Qwen, Volcano Engine, Doubao IME, Qwen IME Free)
 - `Fast paste + clipboard history` — Checked by default. When checked, clipboard-based dictation can appear in Win+V. Uncheck it to exclude VoxType's paste text from Windows clipboard history and restore the previous clipboard where the target supports protected paste.
@@ -299,7 +299,7 @@ See [CHANGELOG.md](CHANGELOG.md)
 
 **Recent Updates:**
 
-- **v0.13.5** — Made the CapsLock long-press threshold a setting (default 200 ms) and fixed presses that had already reached the threshold being misread as short taps when key-up beat the verdict timer
+- **v0.13.5** — Configurable CapsLock timing, earlier sensitive-field checks and a HUD that copies the full transcript behind its preview even if an older result arrives late.
 
 - **v0.13.3** — Added protected paste for scrcpy, restored Codex desktop input-field reads, added short-lived recording retry and a local microphone test, and made correction learning follow keyboard edits
 - **v0.13.1** — Added pre-injection target readiness and stop-anchor window-switch guards (`copy_to_clipboard_on_failure`, `clipboard_fallback_on_window_switch`), automatic clipboard fallback for non-sensitive transcripts when focus is lost/uneditable, tray menu `Copy Last Transcript`, and fixed the LLM HUD notice timer overwrite

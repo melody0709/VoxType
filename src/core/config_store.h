@@ -4,6 +4,7 @@
 #define NOMINMAX
 #endif
 
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <atomic>
@@ -52,6 +53,9 @@ namespace caps_lock_press {
 inline constexpr int kDefaultLongPressMs = 200;
 inline constexpr int kMinLongPressMs = 50;
 inline constexpr int kMaxLongPressMs = 2000;
+constexpr int ClampLongPressMs(int value) noexcept {
+    return std::clamp(value, kMinLongPressMs, kMaxLongPressMs);
+}
 } // namespace caps_lock_press
 
 struct Config {

@@ -695,7 +695,36 @@ inline constexpr int kSensitiveProbeUnknownBrowserWindowAmbiguous = 25;
 struct SensitiveFocusAnchor {
     HWND foreground = nullptr;
     HWND focus = nullptr;
+
+    bool operator==(const SensitiveFocusAnchor&) const = default;
 };
+
+struct CaptureFocus {
+    SensitiveFocusAnchor anchor;
+    std::shared_ptr<std::atomic<int>> probe;
+};
+
+// A delayed worker may still report a password, but cannot undo a mismatch
+// observed when the pending audio becomes a recording.
+inline void PublishSensitiveProbeAnswer(std::atomic<int>& state, int answer) {
+    if (answer == kSensitiveProbeSensitive) {
+        state.store(answer);
+    } else {
+        int pending = kSensitiveProbeUnknownNotStarted;
+        state.compare_exchange_strong(pending, answer);
+    }
+}
+
+inline void RecheckCaptureFocus(const CaptureFocus& start, const SensitiveFocusAnchor& current,
+                                bool passwordNow) {
+    if (passwordNow) {
+        start.probe->store(kSensitiveProbeSensitive);
+    } else if (start.anchor != current) {
+        int answer = start.probe->load();
+        while (answer != kSensitiveProbeSensitive &&
+               !start.probe->compare_exchange_weak(answer, kSensitiveProbeUnknownFocusMoved)) {}
+    }
+}
 
 inline SensitiveFocusAnchor CaptureSensitiveFocusAnchor() {
     SensitiveFocusAnchor anchor;
@@ -866,7 +895,7 @@ inline std::shared_ptr<std::atomic<int>> BeginSensitiveFocusProbe(
                 answer.ok ? browser_bridge::ClassifyFocus(answer.isPassword, true, answer.hasFocus,
                                                           answer.identityMatched, answer.isTextInput)
                           : browser_bridge::FocusStateFromFailure(answer.reason);
-            state->store(SensitiveProbeAnswerFromBrowser(focus), std::memory_order_relaxed);
+            PublishSensitiveProbeAnswer(*state, SensitiveProbeAnswerFromBrowser(focus));
             // Released by this worker when it really finishes, exactly like the
             // UIA path: a caller that stopped waiting must not free the slot.
             s_uiaProbeRunning.store(false, std::memory_order_relaxed);
@@ -910,7 +939,7 @@ inline std::shared_ptr<std::atomic<int>> BeginSensitiveFocusProbe(
             }
             CoUninitialize();
         }
-        state->store(answer, std::memory_order_relaxed);
+        PublishSensitiveProbeAnswer(*state, answer);
         // Released by the worker when it really finishes, never by a caller that
         // stopped waiting: a detached worker can still be reading after a
         // timeout, and clearing the slot there allowed overlapping UIA threads.

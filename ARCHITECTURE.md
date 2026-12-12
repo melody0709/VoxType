@@ -225,7 +225,8 @@ Normal hotkey behavior:
 - When physical `CapsLock` is pressed, it is intercepted first without immediately triggering system Caps Lock toggle.
 - Released before the long-press threshold (`caps_lock_long_press_ms`, default 200 ms, clamped to 50–2000 ms) is considered a short press; the program sends a `CapsLock` event to let the system toggle normally.
 - Held for at least that threshold is considered a long press; recording starts; upon release, recording stops and the Caps Lock state before pressing is restored.
-- The verdict timer is a lowest-priority `WM_TIMER` on the UI thread, so KEYUP can beat it. The decision therefore uses the hold measured since KEYDOWN, and a verdict left over from an earlier press re-arms for the remaining time instead of activating the current press early.
+- The first key-down fixes the threshold for this press. A pending key-up uses unsigned subtraction of the two `KBDLLHOOKSTRUCT::time` values, including across clock wrap. An early `WM_TIMER` re-arms for the remaining interval.
+- `BeginCaptureOnly` starts the sensitive-focus probe before opening the microphone. `BeginAsrAttempt` rechecks the foreground and focused HWNDs. A mismatch blocks shared history even if a late worker reports Safe. A confirmed password takes precedence. Virtual fields may share one HWND, so an early Safe answer gets another probe at activation.
 - The injected `CapsLock` event is allowed to pass through the hook to avoid recursive interception.
 
 ### Recording
@@ -283,6 +284,7 @@ A borderless capsule HUD is displayed at the bottom center during recording. The
 - Direct2D draws the capsule background, thin border, 5 volume bars, and (in actionable recovery mode) a two-row status + ellipsized transcript preview alongside a concentric right pill button (`Copy` / `Retry`).
 - DirectWrite draws status, preview, and button text using DIP measurement, layout, and `CreateEllipsisTrimmingSign` truncation.
 - Hovering over an actionable HUD pauses the auto-hide timer (with a 30 s safety cap) via `TrackMouseEvent(TME_LEAVE)` and resumes hiding shortly after the cursor leaves; right-clicking dismisses the actionable HUD immediately.
+- `ID_HUD_COPY_TRANSCRIPT` copies the full text held by the visible action. The tray uses its own recovery cache. Replacing or hiding the HUD discards its action and deadline. Delayed clipboard notifications match the pending attempt or cancellation token.
 - Win32 window size uses the current window DPI to convert DIP to physical pixels, avoiding text clipping on high DPI.
 - The recording callback calculates PCM RMS for each audio buffer, normalizes it, and drives the volume bars.
 - Volume bars use attack/release smoothing, redrawn via a ~33ms timer during recording.
@@ -432,6 +434,7 @@ Current structure is a flat JSON:
   "enable_partial": true,
   "postprocess": "itn",
   "hotkey": "CapsLock",
+  "caps_lock_long_press_ms": 200,
   "restore_clipboard_after_paste": false,
   "diagnostic_audio_mode": "off",
   "llm_provider": "DeepSeek",

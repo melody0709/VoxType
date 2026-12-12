@@ -152,13 +152,14 @@ if errorlevel 1 exit /b !ERRORLEVEL!
 
 call :write_layout_readme
 
-if "!VOXTYPE_TEST_MODE!"=="1" (
+rem Keep test commands at batch top level so cmd returns their failing exit code.
+if not "!VOXTYPE_TEST_MODE!"=="1" goto :after_tests
     rem asr_audio_replay is BUILT here (never run): it stays EXCLUDE_FROM_ALL for
     rem the normal build, but linking it in the test gate keeps the developer-only
     rem replay target from rotting silently. It was unlinkable for a whole
     rem refactor cycle before 2026-09-28 because nothing verified it.
     echo Building offline protocol/request regression tests...
-    "%CMAKE_EXE%" --build --preset x64-release --target qwen_free_protocol_test qwen_audio_json_test llm_refine_test audio_diagnostics_test asr_json_protocol_test asr_result_classification_test cloud_asr_timeout_test hud_pagination_test hud_action_test dialog_positioning_test audio_resampler_test clipboard_test text_post_process_test correction_learning_test browser_bridge_test ui_strings_test message_forward_test asr_audio_replay
+    "%CMAKE_EXE%" --build --preset x64-release --target qwen_free_protocol_test qwen_audio_json_test llm_refine_test audio_diagnostics_test asr_json_protocol_test asr_result_classification_test cloud_asr_timeout_test hud_pagination_test hud_action_test hotkey_test dialog_positioning_test audio_resampler_test clipboard_test text_post_process_test correction_learning_test browser_bridge_test ui_strings_test message_forward_test asr_audio_replay
     if not "!ERRORLEVEL!"=="0" exit /b !ERRORLEVEL!
     set "VOXTYPE_TEST_EXE=%BUILD_ROOT%\artifacts\tests\qwen_free_protocol_test.exe"
     if not exist "!VOXTYPE_TEST_EXE!" (
@@ -248,6 +249,9 @@ if "!VOXTYPE_TEST_MODE!"=="1" (
     echo Running HUD action regression tests...
     "!VOXTYPE_HUD_ACTION_TEST_EXE!"
     if not "!ERRORLEVEL!"=="0" exit /b !ERRORLEVEL!
+    echo Running CapsLock event timing regression tests...
+    "%BUILD_ROOT%\artifacts\tests\hotkey_test.exe"
+    if not "!ERRORLEVEL!"=="0" exit /b !ERRORLEVEL!
     set "VOXTYPE_DIALOG_POSITIONING_TEST_EXE=%BUILD_ROOT%\artifacts\tests\dialog_positioning_test.exe"
     if not exist "!VOXTYPE_DIALOG_POSITIONING_TEST_EXE!" (
         echo ERROR: Dialog positioning test executable was not produced: !VOXTYPE_DIALOG_POSITIONING_TEST_EXE!
@@ -295,7 +299,7 @@ if "!VOXTYPE_TEST_MODE!"=="1" (
     if not "!ERRORLEVEL!"=="0" exit /b !ERRORLEVEL!
     "%POWERSHELL_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\tests\recording_watchdog_regression.ps1" -SourceRoot "%ROOT%"
     if not "!ERRORLEVEL!"=="0" exit /b !ERRORLEVEL!
-)
+:after_tests
 
 if defined VOXTYPE_PACKAGE_MODE (
     echo Packaging !VOXTYPE_PACKAGE_MODE! from the canonical runtime payload...

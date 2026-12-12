@@ -1,4 +1,8 @@
-#include "hud_action.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "hud.h"
+#include "app_messages.h"
 
 #include <cassert>
 #include <cmath>
@@ -36,6 +40,46 @@ void TestSanitizePreviewText() {
     assert(cutAfterPair[2] == static_cast<wchar_t>(0xD83D));
     assert(cutAfterPair[3] == static_cast<wchar_t>(0xDE00));
     assert(cutAfterPair[4] == L'\x2026');
+}
+
+void TestHudLifetime() {
+    // A message-only window keeps the real HUD transitions off the desktop.
+    g_hudWindow = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                 nullptr, GetModuleHandleW(nullptr), nullptr);
+    assert(g_hudWindow);
+    std::wstring tray = L"B\r\n" + std::wstring(240, L'x');
+    const auto original = tray;
+    HudActionSpec action;
+    action.kind = HudActionKind::CopyTranscript;
+    action.content = tray;
+    action.commandId = ID_HUD_COPY_TRANSCRIPT;
+    action.autoHideMs = kHudHoverMaxHoldMs;
+    ShowHudAction(action);
+    tray = L"A";
+    assert(CurrentHudCopyText() == original && CurrentHudCopyText() != tray);
+    assert(CurrentHudCopyText() != SanitizeHudPreviewText(original));
+    HudWndProc(g_hudWindow, WM_TIMER, kHudHideTimer, 0);
+    assert(CurrentHudActionKind() == HudActionKind::CopyTranscript);
+    action.kind = HudActionKind::RetryAsr;
+    ShowHudAction(action);
+    assert(CurrentHudCopyText().empty());
+    ShowHud(L"Retrying");
+    assert(CurrentHudCopyText().empty());
+    assert(CurrentHudActionKind() == HudActionKind::None);
+    action.kind = HudActionKind::CopyTranscript;
+    ShowHudAction(action);
+    HideHud();
+    assert(CurrentHudCopyText().empty());
+    DestroyWindow(g_hudWindow);
+    g_hudWindow = nullptr;
+
+    HudHideDeadline timer;
+    timer.Set(1000, 200);
+    assert(!timer.Expired(1199) && timer.Expired(1200));
+    timer.Set(1100, 5000);
+    assert(!timer.Expired(1200) && timer.Expired(6100));
+    timer.Set(1300, 0);
+    assert(!timer.Expired(6100));
 }
 
 void TestActionLayoutAcrossDpiWorkWidths() {
@@ -106,6 +150,7 @@ void TestHitTestingAndClickSemantics() {
 
 int main() {
     TestSanitizePreviewText();
+    TestHudLifetime();
     TestActionLayoutAcrossDpiWorkWidths();
     TestHitTestingAndClickSemantics();
     std::cout << "hud_action_test: PASS\n";

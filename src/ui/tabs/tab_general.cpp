@@ -17,7 +17,6 @@
 #include <windowsx.h>
 #include <shellapi.h>
 
-#include <algorithm>
 #include <format>
 
 namespace ui_tab {
@@ -146,11 +145,12 @@ void TabGeneral::CreateControls(HWND parent) {
     control = CreateLabel(parent, S(UiStyle::GeneralLongPressLabelX), shortcutY + S(UiStyle::GeneralShortcutLabelOffsetY),
                           S(UiStyle::GeneralLongPressLabelW), S(UiStyle::LabelH), text.generalLongPressLabel);
     AddGeneralControl(control);
-    HWND longPressEdit = CreateWindowExW(0, L"EDIT", nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER,
+    HWND longPressEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER,
                                          S(UiStyle::GeneralLongPressEditX), shortcutY + S(UiStyle::GeneralShortcutRowOffsetY),
                                          S(UiStyle::GeneralLongPressEditW), S(UiStyle::HotkeyEditH), parent,
                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CAPSLOCK_LONG_PRESS_MS)), GetParentInstance(parent), nullptr);
     ApplyUiFont(longPressEdit);
+    SendMessageW(longPressEdit, EM_SETLIMITTEXT, 9, 0);
     AddGeneralControl(longPressEdit);
     control = CreateLabel(parent, S(UiStyle::ContentLeft), shortcutY + S(UiStyle::GeneralShortcutHintOffsetY),
                           S(UiStyle::GeneralGroupHintW), S(UiStyle::LabelH), text.generalShortcutHint);
@@ -312,7 +312,8 @@ void TabGeneral::LoadControls(HWND parent, const Config& cfg) {
     }
 
     RefreshStartupRegistrationControl(g_settingsWindow ? g_settingsWindow : parent, true);
-    SetWindowTextW(GetDlgItem(parent, IDC_CAPSLOCK_LONG_PRESS_MS), std::to_wstring(cfg.capsLockLongPressMs).c_str());
+    SetDlgItemInt(parent, IDC_CAPSLOCK_LONG_PRESS_MS, caps_lock_press::ClampLongPressMs(cfg.capsLockLongPressMs), FALSE);
+    EnableWindow(GetDlgItem(parent, IDC_CAPSLOCK_LONG_PRESS_MS), GetHotkeyFromEdit(parent, IDC_HOTKEY).key == VK_CAPITAL);
     RefreshBrowserBridgeControl(parent);
     Button_SetCheck(GetDlgItem(parent, IDC_PARTIAL), cfg.enablePartial ? BST_CHECKED : BST_UNCHECKED);
     Button_SetCheck(GetDlgItem(parent, IDC_RESTORE_CLIPBOARD), cfg.restoreClipboardAfterPaste ? BST_UNCHECKED : BST_CHECKED);
@@ -329,15 +330,11 @@ void TabGeneral::SaveControls(HWND parent, Config& cfg) {
     HWND hwnd = parent;
     HotkeyConfig hotkey = GetHotkeyFromEdit(parent, IDC_HOTKEY);
     cfg.hotkey = HotkeyToString(hotkey);
-    {
-        wchar_t longPressBuf[16] = {};
-        GetWindowTextW(GetDlgItem(hwnd, IDC_CAPSLOCK_LONG_PRESS_MS), longPressBuf, 16);
-        // An empty or hand-edited box must not disable the hotkey: clamp instead of
-        // trusting the raw value (the hook clamps again when it reads the config).
-        cfg.capsLockLongPressMs = std::clamp(_wtoi(longPressBuf),
-                                             caps_lock_press::kMinLongPressMs,
-                                             caps_lock_press::kMaxLongPressMs);
-    }
+    BOOL valid = FALSE;
+    const UINT delay = GetDlgItemInt(hwnd, IDC_CAPSLOCK_LONG_PRESS_MS, &valid, FALSE);
+    cfg.capsLockLongPressMs = valid ? caps_lock_press::ClampLongPressMs(static_cast<int>(delay))
+                                    : caps_lock_press::kDefaultLongPressMs;
+    SetDlgItemInt(hwnd, IDC_CAPSLOCK_LONG_PRESS_MS, cfg.capsLockLongPressMs, FALSE);
 
     cfg.enablePartial = Button_GetCheck(GetDlgItem(hwnd, IDC_PARTIAL)) == BST_CHECKED;
     cfg.restoreClipboardAfterPaste = Button_GetCheck(GetDlgItem(hwnd, IDC_RESTORE_CLIPBOARD)) != BST_CHECKED;
@@ -355,6 +352,10 @@ bool TabGeneral::SaveStartupRegistration(HWND parent) {
 }
 
 bool TabGeneral::HandleCommand(HWND parent, WORD notifyCode, WORD controlId, HWND control) {
+    if (controlId == IDC_HOTKEY && notifyCode == EN_CHANGE) {
+        EnableWindow(GetDlgItem(parent, IDC_CAPSLOCK_LONG_PRESS_MS), GetHotkeyFromEdit(parent, IDC_HOTKEY).key == VK_CAPITAL);
+        return true;
+    }
     if (controlId == IDC_MICROPHONE_TEST && notifyCode == BN_CLICKED) {
         return SendToWindow(GetHotkeyTargetWindow(), kMicrophoneTestMessage, 1, 0);
     }
